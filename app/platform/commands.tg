@@ -9,6 +9,8 @@ from command import number, three_places, whole, words_of
 from display import Mirror, display_size
 from find import ColorSpec, Hit, Pixels, Region, find_color, find_images
 from input import key_combo, swipe, touch
+from layout import dump_layout, find_nodes, set_text_on, tap_point
+from proxy import proxy
 from shell import run_shell
 from platform_jni import JNI, Blob, bytes_of, text_of
 
@@ -69,11 +71,11 @@ class Commands:
     def reply(self, line: str) -> str:
         JNI.push_frame()
         try:
-            return self._reply(words_of(line))
+            return self._reply(words_of(line), line.strip())
         finally:
             JNI.pop_frame()
 
-    def _reply(self, a: list[str]) -> str:
+    def _reply(self, a: list[str], line: str) -> str:
         command = a[0]
         if command == "ping":
             return "ok"
@@ -86,6 +88,17 @@ class Commands:
         if command == "swipe":
             swipe(number(a, 1, 0.0), number(a, 2, 0.0), number(a, 3, 0.0), number(a, 4, 0.0), whole(a, 5, 500), whole(a, 6, 10), number(a, 7, 0.0))
             return "ok"
+        if command == "layout":
+            return dump_layout(a[1] if len(a) > 1 else "")
+        if command == "find" or command == "findall" or command == "tap":
+            return self._select(command, line[len(command):].strip())
+        if command == "settext":
+            return self._set_text(a, line)
+        if command == "proxy":
+            value = ""
+            if len(a) > 2 and (a[1] == "set-proxy" or a[1] == "bypass"):
+                value = _text_of_base64(a[2])
+            return proxy(a[1] if len(a) > 1 else "", value, a[3] if len(a) > 3 else "")
         if command == "keycombo":
             key_combo(whole(a, 1, 0), whole(a, 2, 0))
             return "ok"
@@ -115,6 +128,33 @@ class Commands:
         if command == "findmulti":
             return self._find_multi(a)
         return "err unknown command: " + command
+
+    def _select(self, command: str, selector: str) -> str:
+        # the selector is the rest of the line: the labels in it are sentences
+        if len(selector) == 0:
+            return "err " + command + " needs a JSON selector"
+        if command != "tap":
+            return find_nodes(selector, 0 if command == "findall" else 1)
+        # find and touch in one request, so the screen cannot change between
+        error, x, y = tap_point(selector)
+        if error != "":
+            return error
+        touch(float(x), float(y), 40, 1, 0, 0.0)
+        return "{\"x\":" + str(x) + ",\"y\":" + str(y) + "}"
+
+    def _set_text(self, a: list[str], line: str) -> str:
+        if len(a) < 3:
+            return "err settext needs a base64 text and a selector"
+        try:
+            text = _text_of_base64(a[1])
+        except RuntimeError:
+            return "err settext text is not valid base64"
+        rest = line[line.find(" ") + 1:].strip()
+        at = rest.find(" ")
+        selector = rest[at + 1:].strip() if at >= 0 else ""
+        if len(selector) == 0:
+            return "err settext needs a selector"
+        return set_text_on(selector, text)
 
     def _region(self, frame: Pixels, a: list[str], at: int) -> tuple[bool, Region]:
         """The crop at words[at..at+3], or the whole screen; False when it is not on the screen."""

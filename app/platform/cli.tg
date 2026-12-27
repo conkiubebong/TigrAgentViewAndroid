@@ -15,7 +15,7 @@ _KEY_A = 29
 _KEY_V = 50
 _KEY_DEL = 67
 
-_USAGE = "usage: -server [name] | -auto <line> | -touch x y [ms repeat gap jitter random] | -swipe x1 y1 x2 y2 [ms steps radius random] | -screenshot [base64] [x1 y1 x2 y2] | -readClipboard | -paste <base64> | -keyCombo meta key"
+_USAGE = "usage: -server [name] | -auto <line> | -touch x y [ms repeat gap jitter random] | -swipe x1 y1 x2 y2 [ms steps radius random] | -layout [fields] | -screenshot [base64] [x1 y1 x2 y2] | -readClipboard | -paste <base64> | -keyCombo meta key"
 
 
 def _paste(encoded: str) -> None:
@@ -88,6 +88,9 @@ def run(words: list[str]) -> None:
             radius = 0.0
         swipe(number(words, 1, 0.0), number(words, 2, 0.0), number(words, 3, 0.0), number(words, 4, 0.0),
               whole(words, 5, 500), whole(words, 6, 10), radius)
+    elif verb == "-layout":
+        commands = Commands()
+        print(commands.reply("layout " + words[1] if len(words) > 1 else "layout"))
     elif verb == "-screenshot":
         _screenshot(words)
     elif verb == "-readClipboard":

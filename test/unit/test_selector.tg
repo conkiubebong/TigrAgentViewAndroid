@@ -1,0 +1,41 @@
+"""JSON and selector checks, run on the PC."""
+
+from json import parse_json, quote
+from selector import *
+
+
+def check(name: str, ok: bool) -> None:
+    print(("PASS " if ok else "FAIL ") + name)
+
+
+def error_of(source: str) -> str:
+    try:
+        parse_selectors(source)
+    except ValueError as error:
+        return str(error)
+    return ""
+
+
+def run() -> None:
+    one = parse_selectors("{\"textContains\": \"Đăng \\u004e\", \"clickable\": true}")
+    check("object", len(one) == 1 and len(one[0].terms) == 2)
+    first = one[0].terms[0]
+    second = one[0].terms[1]
+    check("escapes", first.field == "text" and first.want == "Đăng N" and first.mode == MATCH_CONTAINS)
+    check("boolean", second.field == "clickable" and second.want == "true")
+    check("list", len(parse_selectors("[{\"text\":\"a\"},{\"resourceId\":\"b\"}]")) == 2)
+    check("unknown key", error_of("{\"txt\":\"a\"}") == "unsupported selector: txt")
+    check("empty", error_of("{}") == "empty selector" and error_of("[]") == "empty selector list")
+    check("bad json", error_of("{text}").startswith("bad selector JSON: "))
+    check("bad list", error_of("[{\"text\":1},").startswith("bad selector list: "))
+    check("surrogates", parse_json("\"\\ud83d\\ude00\"").text == "😀")
+    check("quote", quote("a\"b\\c\n" + chr(1)) == "\"a\\\"b\\\\c\\n\\u0001\"")
+    filters = parse_filters("text,click,resource-id~/log/,package=com.x")
+    check("filters", len(filters) == 3)
+    pattern = filters[1]
+    check("regex filter", pattern.field == "resource-id" and pattern.value == "log" and pattern.mode == FILTER_REGEX)
+    check("options", layout_options("") == DEFAULT_FIELDS and layout_options("full") == FULL_FIELDS)
+    check("xml", escape_xml(clean_xml("a&<" + chr(8211) + chr(1))) == "a&amp;&lt;-?")
+
+
+run()
