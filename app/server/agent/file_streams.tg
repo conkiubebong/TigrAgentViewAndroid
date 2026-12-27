@@ -1,0 +1,292 @@
+"""Streams the gateway opens: a command whose output is streamed, a file
+upload and a file download. Each starts with a FileOp envelope."""
+
+import mem
+from app.core.agent.file_policy import safe_path
+from app.core.auto.json import quote
+from app.core.protocol.gateway import FILE_OP, Framer, Message, file_op_message, framed, rpc_result_message
+from app.platform.linux.crypto import hex_text
+from app.platform.linux.files import create_new, file_info, open_read_nofollow, random_bytes, read, rename, sync, unlink, write_all
+from app.platform.linux.fd import close
+from app.platform.linux.memory import block_of, list_of, utf8
+from app.platform.linux.process import Child, read_pipe, spawn
+from app.platform.linux.quic.connection import QuicConnection
+from app.platform.linux.sockets import Poll
+from app.server.agent.file_rpc import checked_path, make_dirs
+
+_BACKLOG = 1048576            # bytes waiting for the network before reading more
+_CHUNK = 65536
+_UNKNOWN_LIMIT = 8589934592   # an upload of unannounced size
+
+_STDOUT = 1
+_STDERR = 2
+_EXIT = 3
+_FAILED = 4
+
+_OPENING = 0
+_EXEC = 1
+_PUSH = 2
+_PULL = 3
+_DRAIN = 4                    # answered; the rest of the upload is thrown away
+
+
+def _exec_frame(kind: int, data: list[int]) -> list[int]:
+    size = len(data)
+    out: list[int] = [kind, (size >> 24) & 255, (size >> 16) & 255, (size >> 8) & 255, size & 255]
+    out.extend(data)
+    return out
+
+
+class FileTask:
+    id: int
+    link: QuicConnection
+    block: int                # shared by the tasks: one is stepped at a time
+    stage: int
+    framer: Framer
+    done: bool
+    child: list[Child]
+    out_open: bool
+    err_open: bool
+    fd: int
+    path: str
+    temporary: str
+    size: int                 # announced, 0 when unknown
+    count: int
+
+    def __init__(self, id: int, link: QuicConnection, block: int):
+        self.id = id
+        self.link = link
+        self.block = block
+        self.stage = _OPENING
+        self.framer = Framer()
+        self.done = False
+        self.child = []
+        self.out_open = False
+        self.err_open = False
+        self.fd = -1
+        self.path = ""
+        self.temporary = ""
+        self.size = 0
+        self.count = 0
+
+    def close(self) -> None:
+        """Ends what is still running; an unfinished upload leaves nothing."""
+        for child in self.child:
+            child.kill_group()
+            child.close()
+        self.child = []
+        close(self.fd)
+        self.fd = -1
+        if self.temporary != "":
+            unlink(self.temporary)
+            self.temporary = ""
+        self.done = True
+
+    def _finish(self) -> None:
+        self.link.finish(self.id)
+        self.close()
+
+    def _reply(self, ok: bool, result: str, error: str) -> None:
+        self.link.write(self.id, framed(rpc_result_message(0, ok, result, error)))
+
+    # ── start ───────────────────────────────────────────────────────────
+
+    def _open(self) -> None:
+        self.framer.feed(self.link.read(self.id))
+        there, data = self.framer.next()
+        if not there:
+            if self.link.ended(self.id):
+                self._finish()
+            return
+        message = Message(data)
+        if message.kind != FILE_OP:
+            raise ValueError("expected FileOp")
+        op = message.body.text(1)
+        path = message.body.text(2)
+        if op == "exec":
+            self._start_exec(path)
+        elif op == "push":
+            self._start_push(path, message.body.number(3))
+        elif op == "pull":
+            self._start_pull(path)
+        else:
+            raise ValueError("unknown file op " + op)
+
+    def _start_exec(self, command: str) -> None:
+        child = spawn("/system/bin/sh", ["-c", command], [], True)
+        if child.exited:
+            self.link.write(self.id, _exec_frame(_FAILED, utf8("cannot start sh")))
+            self._finish()
+            return
+        self.child.append(child)
+        self.out_open = True
+        self.err_open = True
+        self.stage = _EXEC
+
+    def _start_push(self, path: str, size: int) -> None:
+        self.stage = _PUSH
+        self.size = size
+        try:
+            self.path = checked_path(path)
+            make_dirs(safe_path(self.path[0:self.path.rfind("/")]))
+            temporary = self.path + ".daomai-part-" + hex_text(random_bytes(8))
+            self.fd = create_new(temporary, 432)
+            if self.fd < 0:
+                raise ValueError("cannot create " + temporary)
+            self.temporary = temporary
+        except ValueError as problem:
+            self._give_up(str(problem))
+
+    def _start_pull(self, path: str) -> None:
+        try:
+            clean = checked_path(path)
+            info = file_info(clean)
+            self.fd = open_read_nofollow(clean) if info.exists and not info.directory else -1
+            if self.fd < 0:
+                raise ValueError("cannot open " + clean)
+        except ValueError as problem:
+            self._reply(False, "", str(problem))
+            self._finish()
+            return
+        self.link.write(self.id, framed(file_op_message("data", path, info.size)))
+        self.stage = _PULL
+
+    # ── running ─────────────────────────────────────────────────────────
+
+    def _give_up(self, why: str) -> None:
+        print("push " + self.path + " failed: " + why)
+        self._reply(False, "", why)
+        self.link.finish(self.id)
+        close(self.fd)
+        self.fd = -1
+        if self.temporary != "":
+            unlink(self.temporary)
+            self.temporary = ""
+        self.stage = _DRAIN
+
+    def _push(self) -> None:
+        data = self.framer.pending
+        self.framer.pending = []
+        data.extend(self.link.read(self.id))
+        if len(data) > 0:
+            self.count += len(data)
+            if self.count > (self.size if self.size != 0 else _UNKNOWN_LIMIT):
+                self._give_up("upload larger than announced")
+                return
+            block = block_of(data)
+            written = write_all(self.fd, block, len(data))
+            mem.free(block)
+            if not written:
+                self._give_up("cannot write (disk full?)")
+                return
+        if not self.link.ended(self.id):
+            return
+        if self.size != 0 and self.count != self.size:
+            self._give_up("size mismatch: got " + str(self.count) + ", expected " + str(self.size))
+            return
+        sync(self.fd)
+        if not rename(self.temporary, self.path):
+            self._give_up("cannot rename over " + self.path)
+            return
+        self.temporary = ""
+        print("file pushed: " + self.path + " (" + str(self.count) + " bytes)")
+        self._reply(True, "".join(["{\"path\":", quote(self.path), ",\"bytes\":", str(self.count), "}"]), "")
+        self._finish()
+
+    def _pull(self) -> None:
+        while self.link.buffered(self.id) < _BACKLOG:
+            got = read(self.fd, self.block, _CHUNK)
+            if got <= 0:
+                self._finish()
+                return
+            self.link.write_at(self.id, self.block, got)
+
+    def _exec(self) -> None:
+        # the gateway ending its side means the client cancelled
+        self.link.read(self.id)
+        if self.link.ended(self.id):
+            self._finish()
+            return
+        child = self.child[0]
+        while (self.out_open or self.err_open) and self.link.buffered(self.id) < _BACKLOG:
+            moved = False
+            for kind in [_STDOUT, _STDERR]:
+                if not (self.out_open if kind == _STDOUT else self.err_open):
+                    continue
+                got = read_pipe(child.out if kind == _STDOUT else child.err, self.block, 16384)
+                if got > 0:
+                    self.link.write(self.id, _exec_frame(kind, list_of(self.block, got)))
+                    moved = True
+                elif got < 0:
+                    if kind == _STDOUT:
+                        self.out_open = False
+                    else:
+                        self.err_open = False
+            if not moved:
+                break
+        if not self.out_open and not self.err_open and child.poll():
+            status = child.status & 4294967295
+            code: list[int] = [(status >> 24) & 255, (status >> 16) & 255, (status >> 8) & 255, status & 255]
+            self.link.write(self.id, _exec_frame(_EXIT, code))
+            self._finish()
+
+    def step(self) -> None:
+        if self.stage != _DRAIN and self.stage != _OPENING and self.link.stopped(self.id):
+            self.close()              # the gateway no longer wants the answer
+        elif self.stage == _OPENING:
+            self._open()
+        elif self.stage == _EXEC:
+            self._exec()
+        elif self.stage == _PUSH:
+            self._push()
+        elif self.stage == _PULL:
+            self._pull()
+        else:
+            self.link.read(self.id)
+            if self.link.ended(self.id):
+                self.done = True
+
+    def watch(self, poll: Poll) -> None:
+        if self.stage == _EXEC and self.link.buffered(self.id) < _BACKLOG:
+            for child in self.child:
+                if self.out_open:
+                    poll.add(child.out)
+                if self.err_open:
+                    poll.add(child.err)
+
+
+class FileStreams:
+    link: QuicConnection
+    block: int
+    tasks: list[FileTask]
+
+    def __init__(self, link: QuicConnection):
+        self.link = link
+        self.block = mem.alloc(_CHUNK)
+        self.tasks = []
+
+    def watch(self, poll: Poll) -> None:
+        for task in self.tasks:
+            task.watch(poll)
+
+    def step(self) -> None:
+        for id in self.link.take_streams():
+            self.tasks.append(FileTask(id, self.link, self.block))
+        running: list[FileTask] = []
+        for task in self.tasks:
+            try:
+                task.step()
+            except ValueError as problem:
+                print("file stream: " + str(problem))
+                task._finish()
+            if task.done:
+                self.link.forget(task.id)
+            else:
+                running.append(task)
+        self.tasks = running
+
+    def close(self) -> None:
+        for task in self.tasks:
+            task.close()
+        self.tasks = []
+        mem.free(self.block)

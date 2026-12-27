@@ -3,7 +3,7 @@ datagrams and stream data, within the congestion window."""
 
 from app.core.quic.recovery import MAX_DATAGRAM
 from app.platform.linux.quic.packet import APPLICATION, HANDSHAKE, INITIAL, TAG, header_size, seal_packet
-from app.platform.linux.quic.space import F_CRYPTO, F_MAX_DATA, F_MAX_STREAM_DATA, F_PING, F_RESET, F_RETIRE_ID, F_STREAM, Frame, Sent, Space
+from app.platform.linux.quic.space import F_CRYPTO, F_MAX_DATA, F_MAX_STREAM_DATA, F_MAX_STREAMS_BIDI, F_PING, F_RESET, F_RETIRE_ID, F_STREAM, Frame, Sent, Space
 from app.platform.linux.quic.state import State
 from app.platform.linux.quic.streams import SendStream
 from app.platform.linux.quic.wire import write_frame, write_varint
@@ -81,6 +81,8 @@ def _write_control(q: State, room: int, frames: list[Frame]) -> None:
             if f.id not in q.incoming:
                 continue
             write_frame(q.payload, 17, f.id, q.incoming[f.id].limit)
+        elif f.kind == F_MAX_STREAMS_BIDI:
+            write_frame(q.payload, 18, q.own.streams_bidi)
         elif f.kind == F_RESET:
             write_frame(q.payload, 4, f.id, f.size, f.offset)
         elif f.kind == F_RETIRE_ID:

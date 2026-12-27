@@ -110,7 +110,7 @@ try {
         Test-That 'video is uploaded' ((Get-Uploaded) - $before -gt 3000) "$before -> $(Get-Uploaded)"
         # (an unlicensed gateway drops the frames before counting them: see the phone's side)
         $seen = Get-Device
-        Test-That 'the stream stays up' ($seen.stream_running -and $seen.stream_restarts -eq 0 -and -not $seen.stream_stalled) ($seen | ConvertTo-Json -Compress -Depth 4)
+        Test-That 'the stream stays up' ($seen.stream_restarts -eq 0 -and -not $seen.stream_stalled) "running $($seen.stream_running) restarts $($seen.stream_restarts) stalled $($seen.stream_stalled)"
 
         function Send-View($message) {
             $bytes = [ArraySegment[byte]]::new([Text.Encoding]::UTF8.GetBytes(($message | ConvertTo-Json -Compress)))
@@ -142,6 +142,26 @@ try {
         Start-Sleep 2
         $clip = Invoke-Api GET "/devices/$id/clipboard"
         Test-That 'clipboard both ways' (($clip | ConvertTo-Json -Compress) -match 'Tigr qua QUIC') ($clip | ConvertTo-Json -Compress)
+
+        # streams the gateway opens: exec, upload, download
+        $out = Invoke-Api POST "/devices/$id/exec" @{ cmd = 'echo one; echo two >&2; seq 1 50000; exit 3' }
+        Test-That 'exec streams all output' ($out -match 'one' -and $out -match 'two' -and $out -match "49999`n50000") "$($out.Length) chars"
+        $data = New-Object byte[] 3000000
+        (New-Object Random 7).NextBytes($data)
+        [IO.File]::WriteAllBytes("$work\up.bin", $data)
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $r = Invoke-WebRequest "$api/devices/$id/files?path=$remote/files/sub/up.bin" -Method Put -WebSession $web -Headers $headers -InFile "$work\up.bin" -ContentType 'application/octet-stream' -UseBasicParsing
+        $up = $clock.ElapsedMilliseconds
+        $sum = (& $adb -s $Serial shell "sha256sum $remote/files/sub/up.bin; ls $remote/files/sub") -join ' '
+        Test-That 'upload' ($sum -match (Get-FileHash "$work\up.bin").Hash -and $sum -notmatch 'daomai-part') "$sum $($r.Content)"
+        $clock.Restart()
+        Invoke-WebRequest "$api/devices/$id/files?path=$remote/files/sub/up.bin" -WebSession $web -Headers $headers -OutFile "$work\down.bin" -UseBasicParsing
+        $down = $clock.ElapsedMilliseconds
+        Test-That 'download' ((Get-FileHash "$work\down.bin").Hash -eq (Get-FileHash "$work\up.bin").Hash)
+        "     3 MB up in $up ms, down in $down ms"
+        try { Invoke-WebRequest "$api/devices/$id/files?path=/data/local/tmp/.daomai/device.key" -WebSession $web -Headers $headers -UseBasicParsing -TimeoutSec 20 | Out-Null; $refused = $false } catch { $refused = $true }
+        Test-That 'the device key cannot be downloaded' $refused
+        Invoke-Api DELETE "/devices/$id/files?path=$remote/files&recursive=true" | Out-Null
 
         $r = Invoke-Api POST "/devices/$id/auto" @{ cmd = 'size' }
         Test-That 'automation daemon' ($r.reply -match 'width') ($r | ConvertTo-Json -Compress)

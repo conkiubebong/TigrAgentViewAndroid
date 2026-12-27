@@ -193,6 +193,33 @@ class QuicConnection:
         empty: list[int] = []
         return empty
 
+    # ── streams the server opens ────────────────────────────────────────
+
+    def take_streams(self) -> list[int]:
+        """Two-way streams the server has opened since the last call."""
+        out = self.q.new_streams
+        self.q.new_streams = []
+        return out
+
+    def ended(self, id: int) -> bool:
+        """The other side has sent everything (or given up) and it was read."""
+        if id not in self.q.incoming:
+            return True
+        stream = self.q.incoming[id]
+        return stream.complete() and len(stream.ready) == 0
+
+    def stopped(self, id: int) -> bool:
+        """The other side asked to stop sending on `id`."""
+        return id not in self.q.outgoing
+
+    def buffered(self, id: int) -> int:
+        """Bytes written to `id` and not yet acknowledged."""
+        return self.q.outgoing[id].data.size() if id in self.q.outgoing else 0
+
+    def forget(self, id: int) -> None:
+        if id in self.q.incoming:
+            self.q.incoming.pop(id)
+
     def unsent(self) -> int:
         """Stream bytes queued but never sent: the measure of congestion."""
         total = 0

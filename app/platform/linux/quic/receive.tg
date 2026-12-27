@@ -2,9 +2,9 @@
 
 from app.core.quic.ranges import Ranges
 from app.platform.linux.quic.packet import APPLICATION, HANDSHAKE, INITIAL, Received, Unmasked, open_payload, split_packet, unmask
-from app.platform.linux.quic.space import F_MAX_DATA, F_MAX_STREAM_DATA, F_RESET, F_RETIRE_ID, Frame, Space
+from app.platform.linux.quic.space import F_MAX_DATA, F_MAX_STREAM_DATA, F_MAX_STREAMS_BIDI, F_RESET, F_RETIRE_ID, Frame, Space
 from app.platform.linux.quic.state import STREAM_WINDOW, State, WINDOW
-from app.platform.linux.quic.streams import RecvStream
+from app.platform.linux.quic.streams import RecvStream, SendStream
 from app.platform.linux.quic.wire import Cursor
 
 
@@ -116,10 +116,18 @@ def _stream(q: State, id: int) -> RecvStream:
         return q.incoming[id]
     if (id & 3) != 1:
         raise ValueError("data on a stream the server may not use")
-    stream = RecvStream(id, STREAM_WINDOW)
-    q.incoming[id] = stream
-    q.new_streams.append(id)
-    return stream
+    # opening a stream opens every lower one of its kind (RFC 9000 3.2)
+    for other in range(q.server_next, id + 1, 4):
+        q.incoming[other] = RecvStream(other, STREAM_WINDOW)
+        q.outgoing[other] = SendStream(other, q.peer.stream_bidi_local, -10)
+        q.new_streams.append(other)
+    q.server_next = id + 4
+    if q.server_next // 4 > q.own.streams_bidi - 1024:
+        q.own.streams_bidi += 4096
+        q.control.append(Frame(F_MAX_STREAMS_BIDI))
+    if id >= 4 * q.own.streams_bidi + 1:
+        raise ValueError("too many streams")
+    return q.incoming[id]
 
 
 def _handle_stream(q: State, c: Cursor, kind: int) -> None:
@@ -129,6 +137,8 @@ def _handle_stream(q: State, c: Cursor, kind: int) -> None:
     data = c.span(size)
     if (id & 3) == 0 and id not in q.incoming:
         return                                # our own stream, already closed
+    if (id & 3) == 1 and id < q.server_next and id not in q.incoming:
+        return                                # one the server opened, already closed
     stream = _stream(q, id)
     before = stream.highest
     stream.add(offset, data, size, (kind & 1) != 0)

@@ -10,6 +10,7 @@ from app.server.agent.audio import AudioStream
 from app.server.agent.calls import Daemon
 from app.server.agent.control_session import SERVER_NAME
 from app.server.agent.device import Identity
+from app.server.agent.file_streams import FileStreams
 from app.server.agent.rpc import Calls
 from app.server.agent.screen import ScreenSetting
 from app.server.agent.settings import Settings
@@ -26,6 +27,7 @@ class QuicSession:
     control: int
     trust: Trust
     calls: Calls
+    files: FileStreams
     apk: str
     screen: ScreenSetting
     current: Screen           # the screen settings in force
@@ -43,6 +45,7 @@ class QuicSession:
         self.control = link.open_bi(10)
         self.trust = trust
         self.calls = calls
+        self.files = FileStreams(link)
         self.apk = apk
         self.screen = screen
         self.current = Screen()
@@ -151,13 +154,14 @@ class QuicSession:
         poll.clear()
         self.link.watch(poll)
         self.calls.watch(poll)
+        self.files.watch(poll)
         for stream in self.main:
             stream.watch(poll)
         for stream in self.large:
             stream.watch(poll)
         for sound in self.audio:
             sound.watch(poll)
-        busy = len(self.calls.running) > 0 or len(self.main) == 0
+        busy = len(self.calls.running) > 0 or len(self.files.tasks) > 0 or len(self.main) == 0
         poll.wait(self.link.wait_ms(20 if busy else 100))
         self.link.run()
         self.framer.feed(self.link.read(self.control))
@@ -175,6 +179,7 @@ class QuicSession:
         for sound in self.audio:
             sound.step(self.link)
         self.calls.step()
+        self.files.step()
         for reply in self.calls.take():
             replies.append(reply)
         for id in pongs:
@@ -187,6 +192,7 @@ class QuicSession:
             raise RuntimeError(self.link.error())
 
     def stop(self) -> None:
+        self.files.close()
         for stream in self.main:
             stream.stop()
         for stream in self.large:

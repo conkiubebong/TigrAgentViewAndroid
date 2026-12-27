@@ -7,7 +7,7 @@ from app.core.quic.params import TransportParams
 from app.core.quic.recovery import Congestion, Rtt
 from app.platform.linux.memory import Buf
 from app.platform.linux.quic.keys import Keys, initial_level
-from app.platform.linux.quic.space import F_CRYPTO, F_MAX_DATA, F_MAX_STREAM_DATA, F_RESET, F_RETIRE_ID, F_STREAM, Frame, Space
+from app.platform.linux.quic.space import F_CRYPTO, F_MAX_DATA, F_MAX_STREAM_DATA, F_MAX_STREAMS_BIDI, F_RESET, F_RETIRE_ID, F_STREAM, Frame, Space
 from app.platform.linux.quic.streams import RecvStream, SendStream
 
 WINDOW = 4194304              # connection receive window
@@ -46,6 +46,7 @@ class State:
     outgoing: dict[int, SendStream]
     incoming: dict[int, RecvStream]
     new_streams: list[int]    # opened by the server, not yet taken
+    server_next: int          # the server's next two-way stream id
     uni_opened: int
     uni_limit: int
     datagrams: list[list[int]]
@@ -89,6 +90,7 @@ class State:
         self.outgoing = {}
         self.incoming = {}
         self.new_streams = []
+        self.server_next = 1
         self.uni_opened = 0
         self.uni_limit = 0
         self.datagrams = []
@@ -130,7 +132,7 @@ class State:
             elif f.kind == F_STREAM:
                 if f.id in self.outgoing:
                     self.outgoing[f.id].lose(f.offset, f.size, f.fin)
-            elif f.kind == F_MAX_DATA or f.kind == F_MAX_STREAM_DATA or f.kind == F_RESET or f.kind == F_RETIRE_ID:
+            elif f.kind == F_MAX_DATA or f.kind == F_MAX_STREAM_DATA or f.kind == F_MAX_STREAMS_BIDI or f.kind == F_RESET or f.kind == F_RETIRE_ID:
                 self.control.append(f)
 
     def detect_losses(self, space: Space, now: int) -> None:
