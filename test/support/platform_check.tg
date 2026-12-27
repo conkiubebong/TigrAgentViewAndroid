@@ -1,0 +1,146 @@
+"""Exercises app/platform/linux on a real Linux kernel. Build for android-arm64
+and run on a test phone: tools/check_platform.ps1."""
+
+import mem
+import sys
+from app.platform.linux.crypto import Gcm, hex_text, hkdf_label, hmac, sha256
+from app.platform.linux.fd import close
+from app.platform.linux.files import arch, chmod, file_info, list_dir, mkdir, random_bytes, read_text, rename, rmdir, unlink, write_file
+from app.platform.linux.memory import Buf, block_of, list_of, utf8
+from app.platform.linux.process import mono_us, read_pipe, spawn
+from app.platform.linux.sockets import abstract_connect, abstract_listen, accept, receive, send, wait_fd
+
+
+class Tally:
+    failed: int
+
+    def __init__(self):
+        self.failed = 0
+
+
+TALLY = Tally()
+
+
+def check(name: str, ok: bool) -> None:
+    print(("PASS " if ok else "FAIL ") + name)
+    if not ok:
+        TALLY.failed += 1
+
+
+def check_memory() -> None:
+    buf = Buf()
+    for i in range(1000):
+        buf.number(i, 2)
+    check("buffer grows", buf.size() == 2000 and buf.read_number(1998, 2) == 999)
+    buf.drop(1998)
+    check("buffer drops", buf.take(2) == [3, 231] and buf.size() == 0)
+    buf.free()
+
+
+def check_files(root: str) -> None:
+    mkdir(root)
+    check("write", write_file(root + "/a", utf8("xin chào"), 420))
+    check("read", read_text(root + "/a") == "xin chào")
+    check("rename", rename(root + "/a", root + "/b"))
+    info = file_info(root + "/b")
+    check("info", info.exists and not info.directory and not info.link and info.size == 9 and info.mtime > 0)
+    check("info of a directory", file_info(root).directory)
+    check("chmod", chmod(root + "/b", 384))
+    ok, names = list_dir(root)
+    check("list", ok and names == ["b"])
+    check("remove", unlink(root + "/b") and rmdir(root) and not file_info(root).exists)
+
+
+def check_sockets() -> None:
+    listener = abstract_listen("tigr_platform_check")
+    client = abstract_connect("tigr_platform_check")
+    wait_fd(listener, 1, 1000)
+    server = accept(listener)
+    check("connect", listener >= 0 and client >= 0 and server >= 0)
+    block = block_of(utf8("ping"))
+    check("send", send(client, block, 4) == 4)
+    wait_fd(server, 1, 1000)
+    got = mem.alloc(16)
+    size = receive(server, got, 16)
+    check("receive", size == 4 and list_of(got, 4) == utf8("ping"))
+    check("nothing waits", receive(server, got, 16) == 0)
+    close(client)
+    wait_fd(server, 1, 1000)
+    check("peer closed", receive(server, got, 16) == -1)
+    close(server)
+    close(listener)
+    mem.free(block)
+    mem.free(got)
+
+
+def check_process() -> None:
+    before = mono_us()
+    child = spawn("/system/bin/sh", ["-c", "echo $TIGR; echo no >&2; exit 3"], ["TIGR=yes"], True)
+    out = Buf()
+    err = Buf()
+    block = mem.alloc(256)
+    out_open = True
+    err_open = True
+    while out_open or err_open:
+        if out_open:
+            wait_fd(child.out, 1, 100)
+            n = receive_pipe(child.out, block, out)
+            out_open = n >= 0
+        if err_open:
+            wait_fd(child.err, 1, 100)
+            n = receive_pipe(child.err, block, err)
+            err_open = n >= 0
+    while not child.poll():
+        wait_fd(-1, 0, 10)
+    check("child output", out.take(out.size()) == utf8("yes\n") and err.take(err.size()) == utf8("no\n"))
+    check("exit code", child.status == 3)
+    check("clock", mono_us() > before)
+    child.close()
+    mem.free(block)
+    out.free()
+    err.free()
+
+
+def receive_pipe(fd: int, block: int, into: Buf) -> int:
+    n = read_pipe(fd, block, 256)
+    if n > 0:
+        into.put(block, n)
+    return n
+
+
+def check_crypto() -> None:
+    check("sha256", hex_text(sha256(utf8("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    check("hmac", hex_text(hmac(256, utf8("Jefe"), utf8("what do ya want for nothing?"))) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    secret: list[int] = []
+    for i in range(32):
+        secret.append(i)
+    check("hkdf label", len(hkdf_label(256, secret, "quic key", 16)) == 16)
+    key = random_bytes(16)
+    iv = random_bytes(12)
+    seal = Gcm(key, iv, False)
+    unseal = Gcm(key, iv, True)
+    head = block_of([1, 2, 3])
+    plain = block_of(utf8("video frame"))
+    sealed = mem.alloc(64)
+    opened = mem.alloc(64)
+    size = seal.seal(7, head, 3, plain, 11, sealed)
+    check("seal and open", size == 27 and unseal.open(7, head, 3, sealed, size, opened) == 11 and list_of(opened, 11) == utf8("video frame"))
+    check("wrong number", unseal.open(8, head, 3, sealed, size, opened) == -1)
+    seal.free()
+    unseal.free()
+    for block in [head, plain, sealed, opened]:
+        mem.free(block)
+
+
+def main() -> None:
+    check("arch", arch() == "aarch64")
+    check_memory()
+    check_files("/data/local/tmp/tigragent/check")
+    check_sockets()
+    check_process()
+    check_crypto()
+    print("failed: " + str(TALLY.failed))
+    sys.exit(TALLY.failed)
+
+
+main()

@@ -1,0 +1,139 @@
+"""The lock that lets only one PC drive a phone at a time."""
+
+import mem
+import time
+from android.cmem import c_text
+from app.platform.android.video.cast_net import Outbox
+
+_IDLE_LIMIT = 15.0
+
+@extern("C", dll="libc.so")
+def mkdir(path: int, mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="open")
+def _open(path: int, flags: i32, mode: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so")
+def fcntl(fd: i32, command: i32, argument: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="__errno")
+def _errno() -> int:
+    pass
+
+
+class FileLock:
+    """The record lock the Java servers take, so old and new ones arbitrate."""
+    fd: int
+    held: bool
+
+    def __init__(self):
+        directory = c_text("/data/local/tmp/dmv")
+        mkdir(directory, u32(511))
+        mem.free(directory)
+        path = c_text("/data/local/tmp/dmv/control.lock")
+        self.fd = int(_open(path, i32(2 | 64), i32(438)))       # O_RDWR | O_CREAT
+        mem.free(path)
+        self.held = False
+
+    def _apply(self, kind: int) -> bool:
+        block = mem.alloc(40)                      # struct flock, whole file
+        for i in range(40):
+            mem.write_u8(block + i, 0)
+        mem.write_u16(block, kind)
+        result = int(fcntl(i32(self.fd), i32(6), block))        # F_SETLK
+        mem.free(block)
+        return result == 0
+
+    def acquire(self) -> bool:
+        if self.held or self.fd < 0:
+            self.held = True
+            return True
+        if self._apply(1):                          # F_WRLCK
+            self.held = True
+            return True
+        error = mem.read_u32(_errno())
+        if error == 13 or error == 11:              # held elsewhere
+            return False
+        self.held = True
+        return True
+
+    def release(self) -> None:
+        if self.held and self.fd >= 0:
+            self._apply(2)                          # F_UNLCK
+        self.held = False
+
+
+class Gate:
+    """Who may drive: the lock is taken for as long as fingers or keys are down."""
+    lock: FileLock
+    fingers: list[int]
+    keys: list[int]
+    blocked: bool
+    shown_busy: bool
+    told: bool
+    deadline: float
+    out: Outbox
+
+    def __init__(self, out: Outbox):
+        self.lock = FileLock()
+        self.fingers = []
+        self.keys = []
+        self.blocked = False
+        self.shown_busy = False
+        self.told = False
+        self.deadline = 0.0
+        self.out = out
+
+    def session(self) -> bool:
+        return len(self.fingers) > 0 or len(self.keys) > 0
+
+    def grab(self) -> bool:
+        if self.lock.acquire():
+            if self.shown_busy:
+                self.out.add([100, 0])
+                self.shown_busy = False
+            return True
+        if not self.told:
+            self.out.add([100, 1])
+            self.told = True
+            self.shown_busy = True
+        return False
+
+    def press(self, held: list[int], item: int, down: bool, up: bool) -> bool:
+        """Whether a touch or key message may be injected."""
+        self.deadline = time.time() + _IDLE_LIMIT
+        if down:
+            if not self.session():
+                self.blocked = not self.grab()
+            if item not in held:
+                held.append(item)
+            return self.lock.held and not self.blocked
+        if up or self.session():
+            return self.lock.held and not self.blocked
+        return self.grab()
+
+    def single(self) -> bool:
+        """Text, scroll and hover: allowed when nobody else holds the lock."""
+        self.deadline = time.time() + _IDLE_LIMIT
+        if self.session():
+            return self.lock.held and not self.blocked
+        return self.grab()
+
+    def lift(self, held: list[int], item: int) -> None:
+        if item in held:
+            held.remove(item)
+        self.settle()
+
+    def settle(self) -> None:
+        if not self.session():
+            self.blocked = False
+            self.told = False
+            self.lock.release()
+
+    def reset(self) -> None:
+        self.fingers.clear()
+        self.keys.clear()
+        self.settle()

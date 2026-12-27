@@ -1,0 +1,474 @@
+"""The screen's accessibility tree through UiAutomation: dump, find, set text.
+
+The connection is made on first use and kept; Android allows only one."""
+
+import time
+from android.jni import Jni
+from app.platform.android.device.display import display_size
+from app.core.auto.gesture import RANDOM
+from app.core.auto.json import quote
+from app.platform.android.base.platform_jni import JNI, java_string, text_of
+from app.core.auto.selector import *
+
+_AUTOMATION = "android/app/UiAutomation"
+_NODE = "android/view/accessibility/AccessibilityNodeInfo"
+_SEQUENCE = "Ljava/lang/CharSequence;"
+_WAIT_SECONDS = 3.0
+_SET_TEXT = 2097152
+_FOCUS = 1
+
+TIMEOUT_REPLY = "err TimeoutException: null"
+
+
+class Automation:
+    handle: int       # global reference, 0 until connected
+    thread: int
+
+    def __init__(self):
+        self.handle = 0
+        self.thread = 0
+
+    def close(self) -> None:
+        """The handler thread keeps the VM alive: a one-shot verb must stop it."""
+        if self.handle == 0:
+            return
+        try:
+            JNI.call_void(self.handle, _AUTOMATION, "disconnect", "()V", [])
+            JNI.call_bool(self.thread, "android/os/HandlerThread", "quit", "()Z", [])
+        except RuntimeError:
+            pass
+        JNI.drop_global(self.handle)
+        JNI.drop_global(self.thread)
+        self.handle = 0
+        self.thread = 0
+
+    def connect(self) -> None:
+        if self.handle != 0:
+            return
+        thread = JNI.new("android/os/HandlerThread", "(Ljava/lang/String;)V", [java_string(JNI, "tigr-layout")])
+        JNI.call_void(thread, "android/os/HandlerThread", "start", "()V", [])
+        looper = JNI.call(thread, "android/os/HandlerThread", "getLooper", "()Landroid/os/Looper;", [])
+        link = JNI.new("android/app/UiAutomationConnection", "()V", [])
+        automation = JNI.new(_AUTOMATION, "(Landroid/os/Looper;Landroid/app/IUiAutomationConnection;)V", [looper, link])
+        JNI.call_void(automation, _AUTOMATION, "connect", "()V", [])
+        self.thread = JNI.global_ref(thread)
+        self.handle = JNI.global_ref(automation)
+
+    def root(self) -> int:
+        """The active window's root, 0 after three seconds without one."""
+        self.connect()
+        started = time.time()
+        kicked = False
+        while True:
+            node = JNI.call(self.handle, _AUTOMATION, "getRootInActiveWindow", "()L" + _NODE + ";", [])
+            if node != 0:
+                return node
+            waited = time.time() - started
+            if waited >= _WAIT_SECONDS:
+                return 0
+            if waited > 0.3 and not kicked:
+                self._report_windows()
+                kicked = True
+            time.sleep(0.01)
+
+    def _report_windows(self) -> None:
+        """A fresh connection on a settled screen knows no active window until
+        an event arrives; registering the service again makes Android say."""
+        try:
+            info_class = "android/accessibilityservice/AccessibilityServiceInfo"
+            info = JNI.call(self.handle, _AUTOMATION, "getServiceInfo", "()L" + info_class + ";", [])
+            if info != 0:
+                JNI.call_void(self.handle, _AUTOMATION, "setServiceInfo", "(L" + info_class + ";)V", [info])
+        except RuntimeError:
+            pass
+
+
+AUTOMATION = Automation()
+
+
+class Box:
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    def __init__(self, left: int, top: int, right: int, bottom: int):
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+
+    def bounds(self) -> str:
+        return str(self.left) + " " + str(self.top) + "," + str(self.right) + " " + str(self.bottom)
+
+    def centre(self) -> str:
+        return str((self.left + self.right) // 2) + " " + str((self.top + self.bottom) // 2)
+
+
+def _box(node: int, width: int, height: int) -> Box:
+    """The node's place clipped to the screen; all zero when off it."""
+    rect = JNI.new("android/graphics/Rect", "()V", [])
+    JNI.call_void(node, _NODE, "getBoundsInScreen", "(Landroid/graphics/Rect;)V", [rect])
+    left = max(0, JNI.get_int(rect, "android/graphics/Rect", "left"))
+    top = max(0, JNI.get_int(rect, "android/graphics/Rect", "top"))
+    right = min(width, JNI.get_int(rect, "android/graphics/Rect", "right"))
+    bottom = min(height, JNI.get_int(rect, "android/graphics/Rect", "bottom"))
+    if left >= right or top >= bottom:
+        return Box(0, 0, 0, 0)
+    return Box(left, top, right, bottom)
+
+
+def _chars(node: int, method: str, result: str) -> str:
+    value = JNI.call(node, _NODE, method, "()" + result, [])
+    if value == 0:
+        return ""
+    return clean_xml(text_of(JNI, JNI.call(value, "java/lang/Object", "toString", "()Ljava/lang/String;", [])))
+
+
+class Fields:
+    text: str
+    kind: str
+    package: str
+    resource: str
+    description: str
+
+    def __init__(self, node: int):
+        self.text = _chars(node, "getText", _SEQUENCE)
+        self.kind = _chars(node, "getClassName", _SEQUENCE)
+        self.package = _chars(node, "getPackageName", _SEQUENCE)
+        self.resource = _chars(node, "getViewIdResourceName", "Ljava/lang/String;")
+        self.description = _chars(node, "getContentDescription", _SEQUENCE)
+
+    def get(self, field: str) -> str:
+        if field == "text":
+            return self.text
+        if field == "class":
+            return self.kind
+        if field == "package":
+            return self.package
+        if field == "resource-id":
+            return self.resource
+        return self.description if field == "content-desc" else ""
+
+
+def _children(node: int) -> int:
+    return JNI.call_int(node, _NODE, "getChildCount", "()I", [])
+
+
+def _child(node: int, index: int) -> int:
+    """The child when it is visible to the user, else 0."""
+    child = JNI.call(node, _NODE, "getChild", "(I)L" + _NODE + ";", [index])
+    if child == 0 or not JNI.call_bool(child, _NODE, "isVisibleToUser", "()Z", []):
+        return 0
+    return child
+
+
+def _compile(pattern: str) -> int:
+    return JNI.call_static("java/util/regex/Pattern", "compile", "(Ljava/lang/String;)Ljava/util/regex/Pattern;",
+                           [java_string(JNI, pattern)])
+
+
+def _finds(pattern: int, text: str) -> bool:
+    matcher = JNI.call(pattern, "java/util/regex/Pattern", "matcher",
+                       "(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;", [java_string(JNI, text)])
+    return JNI.call_bool(matcher, "java/util/regex/Matcher", "find", "()Z", [])
+
+
+# ── dump ─────────────────────────────────────────────────────────────────────
+
+class Dump:
+    options: str
+    filters: list[Filter]
+    patterns: list[int]       # parallel to filters; 0 where there is no regex
+    width: int
+    height: int
+    rows: list[str]
+
+    def __init__(self, options: str, width: int, height: int):
+        self.options = options
+        self.width = width
+        self.height = height
+        self.rows = []
+        self.filters = []
+        self.patterns = []
+        for item in parse_filters(options):
+            pattern = 0
+            if item.mode == FILTER_REGEX:
+                try:
+                    pattern = _compile(item.value)
+                except RuntimeError:
+                    continue          # an unreadable regex filters nothing
+            self.filters.append(item)
+            self.patterns.append(pattern)
+
+    def _passes(self, fields: Fields) -> bool:
+        required = 0
+        filled = 0
+        for i in range(len(self.filters)):
+            item = self.filters[i]
+            value = escape_xml(fields.get(item.field))
+            if item.mode == FILTER_SUBSTRING:
+                if item.value not in value:
+                    return False
+            elif item.mode == FILTER_REGEX:
+                pattern = self.patterns[i]
+                if not _finds(pattern, value):
+                    return False
+            else:
+                required += 1
+                if len(value) > 0:
+                    filled += 1
+        return required == 0 or filled > 0
+
+    def visit(self, node: int, depth: int) -> None:
+        fields = Fields(node)
+        # an entirely anonymous node is dropped with everything under it
+        if fields.text == "" and fields.kind == "" and fields.package == "" and fields.resource == "" and fields.description == "":
+            return
+        wanted = self.options
+        parts: list[str] = []
+        for name in ["class", "package", "resource-id", "text", "content-desc"]:
+            if name in wanted:
+                parts.append(quote(name) + ":" + quote(escape_xml(fields.get(name))))
+        if "bounds" in wanted or "click" in wanted:
+            box = _box(node, self.width, self.height)
+            if "bounds" in wanted:
+                parts.append("\"bounds\":" + quote(box.bounds()))
+            if "click" in wanted:
+                parts.append("\"click\":" + quote(box.centre()))
+            if "click_random" in wanted:
+                x = box.left + int(RANDOM.next() * float(box.right - box.left + 1))
+                y = box.top + int(RANDOM.next() * float(box.bottom - box.top + 1))
+                parts.append("\"click_random\":" + quote(str(x) + " " + str(y)))
+        if len(parts) > 0 and self._passes(fields):
+            self.rows.append("{" + ",".join(parts) + "}")
+        if depth >= 64:
+            return
+        for i in range(_children(node)):
+            JNI.push_frame()
+            try:
+                child = _child(node, i)
+                if child != 0:
+                    self.visit(child, depth + 1)
+                    JNI.call_void(child, _NODE, "recycle", "()V", [])
+            finally:
+                JNI.pop_frame()
+
+
+def _header(width: int, height: int, rotation: int, error: str) -> str:
+    out = "{\"width\":" + quote(str(width)) + ",\"height\":" + quote(str(height)) + ",\"rotation\":" + quote(str(rotation))
+    if error != "":
+        out += ",\"error\":" + quote(error)
+    return out + "}"
+
+
+def dump_layout(spec: str) -> str:
+    size = display_size()
+    root = AUTOMATION.root()
+    if root == 0:
+        return TIMEOUT_REPLY
+    dump = Dump(layout_options(spec), size.width, size.height)
+    dump.visit(root, 0)
+    rows: list[str] = [_header(size.width, size.height, size.rotation, "")]
+    for row in dump.rows:
+        rows.append(row)
+    return "[" + ",".join(rows) + "]"
+
+
+# ── find ─────────────────────────────────────────────────────────────────────
+
+class Matcher:
+    selectors: list[Selector]
+    patterns: list[list[int]]     # compiled regexes, by selector then term
+
+    def __init__(self, source: str):
+        """Raises ValueError with the text the host should see."""
+        self.selectors = parse_selectors(source)
+        self.patterns = []
+        for selector in self.selectors:
+            compiled: list[int] = []
+            for term in selector.terms:
+                pattern = 0
+                if term.mode == MATCH_REGEX:
+                    try:
+                        pattern = _compile(term.want)
+                    except RuntimeError as error:
+                        raise ValueError("bad regex for " + term.field + ": " + str(error))
+                compiled.append(pattern)
+            self.patterns.append(compiled)
+
+    def matches(self, index: int, fields: Fields, node: int) -> bool:
+        selector = self.selectors[index]
+        compiled = self.patterns[index]
+        for i in range(len(selector.terms)):
+            term = selector.terms[i]
+            field = term.field
+            if field in ["text", "class", "package", "resource-id", "content-desc"]:
+                have = fields.get(field)
+            else:
+                method = "is" + field[:1].upper() + field[1:]
+                have = "true" if JNI.call_bool(node, _NODE, method, "()Z", []) else "false"
+            if term.mode == MATCH_REGEX:
+                pattern = compiled[i]
+                if not _finds(pattern, have):
+                    return False
+            elif term.mode == MATCH_CONTAINS:
+                if term.want not in have:
+                    return False
+            elif term.mode == MATCH_PREFIX:
+                if not have.startswith(term.want):
+                    return False
+            elif have != term.want:
+                return False
+        return True
+
+
+class Hit:
+    rank: int
+    box: Box
+    row: str
+
+    def __init__(self, rank: int, box: Box, row: str):
+        self.rank = rank
+        self.box = box
+        self.row = row
+
+
+class Search:
+    """Matches of the best selector seen: an earlier selector beats any number
+    of matches of a later one."""
+    matcher: Matcher
+    limit: int
+    width: int
+    height: int
+    rank: int
+    hits: list[Hit]
+
+    def __init__(self, matcher: Matcher, limit: int, width: int, height: int):
+        self.matcher = matcher
+        self.limit = limit
+        self.width = width
+        self.height = height
+        self.rank = 1000000
+        self.hits = []
+
+    def visit(self, node: int, depth: int) -> bool:
+        """True once nothing can improve on what is held."""
+        fields = Fields(node)
+        for i in range(len(self.matcher.selectors)):
+            if i > self.rank:
+                break
+            if not self.matcher.matches(i, fields, node):
+                continue
+            box = _box(node, self.width, self.height)
+            row = ("{\"text\":" + quote(escape_xml(fields.text)) + ",\"class\":" + quote(escape_xml(fields.kind))
+                   + ",\"package\":" + quote(escape_xml(fields.package)) + ",\"resource-id\":" + quote(escape_xml(fields.resource))
+                   + ",\"content-desc\":" + quote(escape_xml(fields.description)) + ",\"match\":" + str(i)
+                   + ",\"bounds\":" + quote(box.bounds()) + ",\"click\":" + quote(box.centre()) + "}")
+            if i < self.rank:
+                self.rank = i
+                self.hits = []
+            self.hits.append(Hit(i, box, row))
+            if self.rank == 0 and self.limit > 0 and len(self.hits) >= self.limit:
+                return True
+            break
+        if depth >= 64:
+            return False
+        for i in range(_children(node)):
+            JNI.push_frame()
+            done = False
+            try:
+                child = _child(node, i)
+                if child != 0:
+                    done = self.visit(child, depth + 1)
+                    JNI.call_void(child, _NODE, "recycle", "()V", [])
+            finally:
+                JNI.pop_frame()
+            if done:
+                return True
+        return False
+
+
+def find_nodes(source: str, limit: int) -> str:
+    """`[header, match...]`; a selector that cannot be honoured is reported in the header."""
+    size = display_size()
+    try:
+        matcher = Matcher(source)
+    except ValueError as error:
+        return "[" + _header(size.width, size.height, size.rotation, str(error)) + "]"
+    root = AUTOMATION.root()
+    if root == 0:
+        return TIMEOUT_REPLY
+    search = Search(matcher, limit, size.width, size.height)
+    search.visit(root, 0)
+    rows: list[str] = [_header(size.width, size.height, size.rotation, "")]
+    for hit in search.hits:
+        rows.append(hit.row)
+    return "[" + ",".join(rows) + "]"
+
+
+def tap_point(source: str) -> tuple[str, int, int]:
+    """("", x, y) of the first match, or the error reply."""
+    size = display_size()
+    try:
+        matcher = Matcher(source)
+    except ValueError as error:
+        return ("err " + str(error), 0, 0)
+    root = AUTOMATION.root()
+    if root == 0:
+        return (TIMEOUT_REPLY, 0, 0)
+    search = Search(matcher, 1, size.width, size.height)
+    search.visit(root, 0)
+    if len(search.hits) == 0:
+        return ("err notfound", 0, 0)
+    hit = search.hits[0]
+    box = hit.box
+    return ("", (box.left + box.right) // 2, (box.top + box.bottom) // 2)
+
+
+# ── set text ─────────────────────────────────────────────────────────────────
+
+def _type_into(node: int, text: str) -> int:
+    bundle = JNI.new("android/os/Bundle", "()V", [])
+    JNI.call_void(bundle, "android/os/Bundle", "putCharSequence", "(Ljava/lang/String;Ljava/lang/CharSequence;)V",
+                  [java_string(JNI, "ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE"), java_string(JNI, text)])
+    JNI.call_bool(node, _NODE, "performAction", "(I)Z", [_FOCUS])      # some editors need it
+    done = JNI.call_bool(node, _NODE, "performAction", "(ILandroid/os/Bundle;)Z", [_SET_TEXT, bundle])
+    return 1 if done else -1
+
+
+def _set_walk(matcher: Matcher, node: int, text: str, depth: int) -> int:
+    """1 set, -1 refused, 0 no match below here."""
+    fields = Fields(node)
+    for i in range(len(matcher.selectors)):
+        if matcher.matches(i, fields, node):
+            return _type_into(node, text)
+    if depth >= 64:
+        return 0
+    for i in range(_children(node)):
+        JNI.push_frame()
+        result = 0
+        try:
+            child = _child(node, i)
+            if child != 0:
+                result = _set_walk(matcher, child, text, depth + 1)
+                JNI.call_void(child, _NODE, "recycle", "()V", [])
+        finally:
+            JNI.pop_frame()
+        if result != 0:
+            return result
+    return 0
+
+
+def set_text_on(source: str, text: str) -> str:
+    try:
+        matcher = Matcher(source)
+    except ValueError as error:
+        return "err " + str(error)
+    root = AUTOMATION.root()
+    if root == 0:
+        return "err no window"
+    result = _set_walk(matcher, root, text, 0)
+    if result == 1:
+        return "OK"
+    return "err setText rejected (field not editable?)" if result == -1 else "err notfound"

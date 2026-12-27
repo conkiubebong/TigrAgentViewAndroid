@@ -1,0 +1,111 @@
+"""Byte output and the two checksums of a DEX header."""
+
+
+class Out:
+    data: list[int]
+
+    def __init__(self):
+        self.data = []
+
+    def size(self) -> int:
+        return len(self.data)
+
+    def u8(self, value: int) -> None:
+        self.data.append(value & 255)
+
+    def u16(self, value: int) -> None:
+        self.u8(value)
+        self.u8(value >> 8)
+
+    def u32(self, value: int) -> None:
+        self.u16(value)
+        self.u16(value >> 16)
+
+    def uleb(self, value: int) -> None:
+        while value >= 128:
+            self.u8((value & 127) | 128)
+            value >>= 7
+        self.u8(value)
+
+    def align4(self) -> None:
+        while len(self.data) % 4 != 0:
+            self.data.append(0)
+
+    def add(self, other: Out) -> None:
+        for byte in other.data:
+            self.data.append(byte)
+
+    def set32(self, at: int, value: int) -> None:
+        for i in range(4):
+            self.data[at + i] = (value >> (8 * i)) & 255
+
+
+def _rotl(value: int, by: int) -> int:
+    return ((value << by) | (value >> (32 - by))) & 4294967295
+
+
+def sha1(data: list[int], start: int) -> list[int]:
+    message: list[int] = []
+    for i in range(start, len(data)):
+        message.append(data[i])
+    bits = len(message) * 8
+    message.append(128)
+    while len(message) % 64 != 56:
+        message.append(0)
+    for i in range(8):
+        message.append((bits >> (56 - 8 * i)) & 255)
+    state: list[int] = [1732584193, 4023233417, 2562383102, 271733878, 3285377520]
+    block = 0
+    while block < len(message):
+        w: list[int] = []
+        for i in range(16):
+            at = block + i * 4
+            w.append((message[at] << 24) | (message[at + 1] << 16) | (message[at + 2] << 8) | message[at + 3])
+        for i in range(16, 80):
+            w.append(_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1))
+        a = state[0]
+        b = state[1]
+        c = state[2]
+        d = state[3]
+        e = state[4]
+        for i in range(80):
+            f = 0
+            k = 0
+            if i < 20:
+                f = (b & c) | ((b ^ 4294967295) & d)
+                k = 1518500249
+            elif i < 40:
+                f = b ^ c ^ d
+                k = 1859775393
+            elif i < 60:
+                f = (b & c) | (b & d) | (c & d)
+                k = 2400959708
+            else:
+                f = b ^ c ^ d
+                k = 3395469782
+            next_a = (_rotl(a, 5) + f + e + k + w[i]) & 4294967295
+            e = d
+            d = c
+            c = _rotl(b, 30)
+            b = a
+            a = next_a
+        state[0] = (state[0] + a) & 4294967295
+        state[1] = (state[1] + b) & 4294967295
+        state[2] = (state[2] + c) & 4294967295
+        state[3] = (state[3] + d) & 4294967295
+        state[4] = (state[4] + e) & 4294967295
+        block += 64
+    digest: list[int] = []
+    for word in state:
+        for i in range(4):
+            digest.append((word >> (24 - 8 * i)) & 255)
+    return digest
+
+
+def adler32(data: list[int], start: int) -> int:
+    a = 1
+    b = 0
+    for i in range(start, len(data)):
+        a = (a + data[i]) % 65521
+        b = (b + a) % 65521
+    return (b << 16) | a

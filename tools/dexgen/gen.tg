@@ -2,7 +2,8 @@
 
 import fs
 import sys
-from dex import *
+from dex import build_dex
+from dex_model import *
 
 _PACKAGE = "Lcom/daomai/agent/"
 _RECEIVER = "Landroid/content/BroadcastReceiver;"

@@ -1,0 +1,307 @@
+"""Control messages: input injection, clipboard and dispatch."""
+
+import time
+from android.jni import Jni, jfloat
+from app.platform.android.video.cast_apps import rotate_screen, show_panel, start_app
+from app.platform.android.video.cast_gate import Gate
+from app.platform.android.video.cast_power import ScreenPower
+from app.platform.android.video.cast_log import debug, info, warn
+from app.platform.android.video.cast_net import Outbox, big_endian
+from app.platform.android.video.cast_video import RESET_CLIENT, Video
+from app.platform.android.device.clipboard import clip_stamp, get_text, set_text
+from app.platform.android.device.display import display_size, sdk, service
+from app.platform.android.base.platform_jni import JNI, java_string, text_of
+from app.core.video.scr_pointers import *
+from app.core.video.scr_protocol import *
+from app.platform.android.base.shell_context import shell_context
+
+_MOTION = "android/view/MotionEvent"
+_PROPERTIES = "android/view/MotionEvent$PointerProperties"
+_COORDS = "android/view/MotionEvent$PointerCoords"
+_INPUT = "android/hardware/input/IInputManager"
+_POWER_KEY = 26
+_WAKE_KEY = 224
+_BACK_KEY = 4
+
+
+def _uptime() -> int:
+    return JNI.call_static_long("android/os/SystemClock", "uptimeMillis", "()J", [])
+
+
+class Controller:
+    video: Video
+    out: Outbox
+    gate: Gate
+    pointers: Pointers
+    injector: int             # IInputManager, a global reference
+    last_down: int
+    power: ScreenPower
+    power_at: float           # when to turn the display off again, 0 = never
+    autosync: bool
+    stamp: int
+    clip_text: str
+    apps: list[str]           # start-app requests to run outside message handling
+
+    def __init__(self, video: Video, out: Outbox, autosync: bool):
+        self.video = video
+        self.out = out
+        self.gate = Gate(out)
+        self.pointers = Pointers()
+        manager = JNI.call_static(_INPUT + "$Stub", "asInterface", "(Landroid/os/IBinder;)L" + _INPUT + ";", [service("input")])
+        self.injector = JNI.global_ref(manager)
+        self.last_down = 0
+        self.power = ScreenPower()
+        self.power_at = 0.0
+        self.autosync = autosync
+        self.stamp = 0
+        self.clip_text = ""
+        self.apps = []
+        if autosync:
+            self.stamp = clip_stamp()
+            if sdk() < 26:
+                self.clip_text = get_text()
+
+    # ── injection ───────────────────────────────────────────────────────────
+
+    def _inject(self, event: int, mode: int) -> None:
+        try:
+            JNI.call_bool(self.injector, _INPUT, "injectInputEvent", "(Landroid/view/InputEvent;I)Z", [event, mode])
+        except RuntimeError as error:
+            warn("input injection refused: " + str(error))
+
+    def key(self, action: int, code: int, repeat: int, meta: int, mode: int) -> None:
+        now = _uptime()
+        event = JNI.new("android/view/KeyEvent", "(JJIIIIIIII)V", [now, now, action, code, repeat, meta, -1, 0, 0, 257])
+        self._inject(event, mode)
+
+    def tap_key(self, code: int, mode: int) -> None:
+        self.key(DOWN, code, 0, 0, mode)
+        self.key(UP, code, 0, 0, mode)
+
+    def _motion(self, motion: Motion, horizontal: float, vertical: float) -> None:
+        count = len(motion.pointers)
+        properties = JNI.new_array(_PROPERTIES, count)
+        coords = JNI.new_array(_COORDS, count)
+        for i in range(count):
+            pointer = motion.pointers[i]
+            item = JNI.new(_PROPERTIES, "()V", [])
+            JNI.set_int(item, _PROPERTIES, "id", pointer.local)
+            JNI.set_int(item, _PROPERTIES, "toolType", pointer.tool)
+            JNI.set_element(properties, i, item)
+            point = JNI.new(_COORDS, "()V", [])
+            for axis, value in [(0, pointer.x), (1, pointer.y), (2, pointer.pressure)]:
+                JNI.call_void(point, _COORDS, "setAxisValue", "(IF)V", [axis, jfloat(value)])
+            if motion.action == SCROLL_ACTION:
+                JNI.call_void(point, _COORDS, "setAxisValue", "(IF)V", [10, jfloat(horizontal)])
+                JNI.call_void(point, _COORDS, "setAxisValue", "(IF)V", [9, jfloat(vertical)])
+            JNI.set_element(coords, i, point)
+        one = jfloat(1.0)
+        event = JNI.call_static(_MOTION, "obtain",
+                                "(JJII[L" + _PROPERTIES + ";[L" + _COORDS + ";IIFFIIII)Landroid/view/MotionEvent;",
+                                [motion.down_time, _uptime(), motion.action, count, properties, coords,
+                                 0, motion.buttons, one, one, 0, 0, motion.source, 0])
+        if motion.action_button != 0:
+            JNI.call_void(event, _MOTION, "setActionButton", "(I)V", [motion.action_button])
+        self._inject(event, 0)
+        JNI.call_void(event, _MOTION, "recycle", "()V", [])
+
+    def _position(self, m: Message) -> tuple[bool, float, float]:
+        """Frame coordinates to the screen; False for a frame of another size."""
+        video = self.video
+        if video.width == 0:
+            return (True, float(m.x), float(m.y))
+        if m.width != video.width or m.height != video.height:
+            return (False, 0.0, 0.0)
+        x = int(float(video.display.width) * (1.0 / float(video.width)) * float(m.x))
+        y = int(float(video.display.height) * (1.0 / float(video.height)) * float(m.y))
+        return (True, float(x), float(y))
+
+    def _touch(self, m: Message) -> None:
+        found, x, y = self._position(m)
+        if not found:
+            return
+        item = m.pointer
+        if m.action == HOVER_MOVE and not self.gate.session():
+            allowed = True
+        else:
+            allowed = self.gate.press(self.gate.fingers, item, m.action == DOWN, m.action == UP)
+        if allowed:
+            now = _uptime()
+            for motion in self.pointers.touch(item, m.action, x, y, m.pressure, m.action_button, m.buttons, now):
+                self.last_down = motion.down_time
+                self._motion(motion, 0.0, 0.0)
+        if m.action == UP and m.buttons == 0:
+            self.gate.lift(self.gate.fingers, item)
+
+    def _scroll(self, m: Message) -> None:
+        found, x, y = self._position(m)
+        if not found or not self.gate.single():
+            return
+        horizontal = 1.0 if m.horizontal == 32767 else float(m.horizontal) / 32768.0
+        vertical = 1.0 if m.vertical == 32767 else float(m.vertical) / 32768.0
+        pointer = Pointer(0, 0)
+        pointer.x = x
+        pointer.y = y
+        pointer.tool = MOUSE
+        shot: list[Pointer] = []
+        shot.append(pointer)
+        motion = Motion(SCROLL_ACTION, MOUSE_SOURCE, m.buttons, 0, self.last_down, shot)
+        self._motion(motion, horizontal * 16.0, vertical * 16.0)
+        self.gate.settle()
+
+    def _text(self, text: str) -> None:
+        if not self.gate.single():
+            return
+        map_class = "android/view/KeyCharacterMap"
+        keys = JNI.call_static(map_class, "load", "(I)L" + map_class + ";", [-1])
+        for ch in text:
+            JNI.push_frame()
+            try:
+                chars = JNI.call(java_string(JNI, ch), "java/lang/String", "toCharArray", "()[C", [])
+                events = JNI.call(keys, map_class, "getEvents", "([C)[Landroid/view/KeyEvent;", [chars])
+                if events == 0:
+                    warn("cannot type U+" + str(ord(ch)))
+                else:
+                    for i in range(JNI.array_length(events)):
+                        self._inject(JNI.element(events, i), 0)
+            finally:
+                JNI.pop_frame()
+        self.gate.settle()
+
+    # -- power ----------------------------------------------------------------
+
+    def _press_power(self) -> None:
+        self.tap_key(_POWER_KEY, 0)
+        if self.power.forced_off:
+            self.power_at = time.time() + 0.2
+
+    # ── clipboard ───────────────────────────────────────────────────────────
+
+    def _send_clipboard(self, text: str) -> None:
+        self.out.add_text([0], text, 262139)
+
+    def watch_clipboard(self) -> None:
+        if not self.autosync:
+            return
+        if sdk() >= 26:
+            stamp = clip_stamp()
+            if stamp == 0 or stamp == self.stamp:
+                return
+            self.stamp = stamp
+            text = get_text()
+        else:
+            text = get_text()
+            if text == self.clip_text:
+                return
+            self.clip_text = text
+        if text != "":
+            self._send_clipboard(text)
+
+    def _get_clipboard(self, copy: int) -> None:
+        if copy != 0 and sdk() >= 24:
+            self.tap_key(278 if copy == 1 else 277, 2)
+        text = get_text()
+        if text != "":
+            self._send_clipboard(text)
+
+    def _set_clipboard(self, m: Message) -> None:
+        if get_text() != m.text and set_text(m.text):
+            self.clip_text = m.text
+            if sdk() >= 26:
+                self.stamp = clip_stamp()
+        if m.flag and sdk() >= 24:
+            self.tap_key(279, 0)
+        if m.sequence != 0:
+            ack: list[int] = [1]
+            big_endian(ack, m.sequence, 8)
+            self.out.add(ack)
+
+    # ── dispatch ────────────────────────────────────────────────────────────
+
+    def handle(self, m: Message) -> None:
+        """One message; a Java failure is logged and the next one goes on."""
+        JNI.push_frame()
+        try:
+            self._handle(m)
+        except RuntimeError as error:
+            warn("control message " + str(m.kind) + " failed: " + str(error))
+        finally:
+            JNI.pop_frame()
+
+    def _handle(self, m: Message) -> None:
+        kind = m.kind
+        if kind == TOUCH:
+            self._touch(m)
+        elif kind == KEYCODE:
+            code = m.key
+            if self.gate.press(self.gate.keys, code, m.action == DOWN, m.action == UP):
+                self.key(m.action, code, m.repeat, m.meta, 0)
+                if self.power.forced_off and m.action == UP and (code == _POWER_KEY or code == _WAKE_KEY):
+                    self.power_at = time.time() + 0.2
+            if m.action == UP:
+                self.gate.lift(self.gate.keys, code)
+        elif kind == SCROLL:
+            self._scroll(m)
+        elif kind == TEXT:
+            self._text(m.text)
+        elif kind == BACK_OR_SCREEN_ON:
+            item = -_BACK_KEY
+            if self.gate.press(self.gate.keys, item, m.action == DOWN, m.action == UP):
+                if self.power.interactive():
+                    self.key(m.action, _BACK_KEY, 0, 0, 0)
+                elif m.action == DOWN:
+                    self._press_power()
+            if m.action == UP:
+                self.gate.lift(self.gate.keys, item)
+        elif kind == SET_CLIPBOARD:
+            self._set_clipboard(m)
+        elif kind == GET_CLIPBOARD:
+            self._get_clipboard(m.key)
+        elif kind == SYNC_FRAME:
+            self.video.set_parameter("request-sync", 0)
+        elif kind == BITRATE:
+            self.video.set_bitrate(m.bitrate)
+        elif kind == VIDEO_SETTINGS:
+            self.video.change(m.max_size, m.bitrate, m.fps)
+        elif kind == RESET_VIDEO:
+            self.video.reset_flags |= RESET_CLIENT
+        elif kind == DISPLAY_POWER:
+            self.power.set(m.flag)
+        elif kind == ROTATE:
+            rotate_screen()
+        elif kind == EXPAND_NOTIFICATIONS or kind == EXPAND_SETTINGS or kind == COLLAPSE_PANELS:
+            show_panel(kind)
+        elif kind == START_APP:
+            start_app(m.text)
+        else:
+            debug("control message " + str(kind) + " is not supported")
+
+    def tick(self, now: float) -> None:
+        """Timers: the display forced off again, and input left stuck down."""
+        if self.power_at > 0.0 and now >= self.power_at:
+            self.power_at = 0.0
+            self.power.applied = -1
+            JNI.push_frame()
+            try:
+                self.power.set(False)
+            finally:
+                JNI.pop_frame()
+        if (self.gate.lock.held or self.gate.session()) and now > self.gate.deadline:
+            self.release_input()
+
+    def release_input(self) -> None:
+        JNI.push_frame()
+        try:
+            if self.gate.lock.held:
+                for code in self.gate.keys:
+                    if code > 0:
+                        self.key(UP, code, 0, 0, 0)
+                for motion in self.pointers.cancel_all():
+                    self._motion(motion, 0.0, 0.0)
+            else:
+                self.pointers.cancel_all()
+        except RuntimeError as error:
+            warn("could not release stuck input: " + str(error))
+        finally:
+            JNI.pop_frame()
+        self.gate.reset()

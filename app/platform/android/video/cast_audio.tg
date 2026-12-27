@@ -1,0 +1,309 @@
+"""The device's audio output, as raw PCM or Opus, read without blocking."""
+
+import mem
+import time
+from android.jni import Jni
+from app.platform.android.video.cast_apps import start_activity
+from app.platform.android.video.cast_log import info, warn
+from app.platform.android.video.cast_net import Outbox, big_endian
+from app.platform.android.device.display import sdk, service
+from app.platform.android.base.platform_jni import JNI, java_string, text_of
+from app.core.video.scr_options import Options
+from app.platform.android.base.shell_context import shell_context
+
+_RECORD = "android/media/AudioRecord"
+_CODEC = "android/media/MediaCodec"
+_INFO = "android/media/MediaCodec$BufferInfo"
+_REMOTE_SUBMIX = 8
+_CHUNK = 4096
+_RAW_ID = 7496055          # "raw"
+_OPUS_ID = 1869641075      # "opus"
+_NONBLOCKING = 1
+
+
+class Audio:
+    options: Options
+    out: Outbox
+    recorder: int           # global references
+    codec: int
+    buffer_info: int
+    timestamp: int
+    direct: int             # ByteBuffer over `store`
+    store: int
+    head: int
+    active: bool
+    failed: bool            # an encoder or configuration error: fatal
+    opus: bool
+    waiting_input: int      # an input buffer taken but not yet filled, -1 = none
+    input_buffer: int
+    last_stamp: int
+    next_pts: int
+    previous_pts: int
+    software_opus: bool
+    last_software: int
+
+    def __init__(self, options: Options, out: Outbox):
+        self.options = options
+        self.out = out
+        self.recorder = 0
+        self.codec = 0
+        self.buffer_info = 0
+        self.timestamp = 0
+        self.direct = 0
+        self.store = mem.alloc(_CHUNK)
+        self.head = mem.alloc(16)
+        self.active = False
+        self.failed = False
+        self.opus = options.audio_codec == "opus"
+        self.waiting_input = -1
+        self.input_buffer = 0
+        self.last_stamp = -1
+        self.next_pts = 0
+        self.previous_pts = 0
+        self.software_opus = False
+        self.last_software = 0
+
+    def _disable(self, code: int) -> None:
+        self.out.add([0, 0, 0, code])
+        self.active = False
+
+    def start(self) -> None:
+        release = sdk()
+        if release < 30:
+            warn("audio needs Android 11 or newer")
+            self._disable(0)
+            return
+        if not self.opus and self.options.audio_codec != "raw":
+            warn("unsupported audio codec " + self.options.audio_codec)
+            self.failed = True
+            self._disable(1)
+            return
+        JNI.push_frame()
+        try:
+            if self.opus:
+                try:
+                    self._open_encoder()
+                except RuntimeError as error:
+                    warn("audio encoder: " + str(error))
+                    self.failed = True
+                    self._disable(1)
+                    return
+            try:
+                if release == 30:
+                    self._capture_in_front()
+                else:
+                    self._capture()
+            except RuntimeError as error:
+                warn("audio capture: " + str(error))
+                self._disable(0)
+                return
+            if self.opus:
+                JNI.call_void(self.codec, _CODEC, "start", "()V", [])
+            identifier: list[int] = []
+            big_endian(identifier, _OPUS_ID if self.opus else _RAW_ID, 4)
+            self.out.add(identifier)
+            self.active = True
+            info("audio capture started")
+        finally:
+            JNI.pop_frame()
+
+    def _open_encoder(self) -> None:
+        if self.options.audio_encoder != "":
+            codec = JNI.call_static(_CODEC, "createByCodecName", "(Ljava/lang/String;)Landroid/media/MediaCodec;",
+                                    [java_string(JNI, self.options.audio_encoder)])
+        else:
+            codec = JNI.call_static(_CODEC, "createEncoderByType", "(Ljava/lang/String;)Landroid/media/MediaCodec;",
+                                    [java_string(JNI, "audio/opus")])
+        self.codec = JNI.global_ref(codec)
+        self.buffer_info = JNI.global_ref(JNI.new(_INFO, "()V", []))
+        name = text_of(JNI, JNI.call(codec, _CODEC, "getCanonicalName", "()Ljava/lang/String;", []))
+        self.software_opus = name == "c2.android.opus.encoder"
+        media = JNI.new("android/media/MediaFormat", "()V", [])
+        cls = "android/media/MediaFormat"
+        JNI.call_void(media, cls, "setString", "(Ljava/lang/String;Ljava/lang/String;)V",
+                      [java_string(JNI, "mime"), java_string(JNI, "audio/opus")])
+        for key, value in [("bitrate", self.options.audio_bit_rate), ("channel-count", 2), ("sample-rate", 48000)]:
+            JNI.call_void(media, cls, "setInteger", "(Ljava/lang/String;I)V", [java_string(JNI, key), value])
+        JNI.call_void(self.codec, _CODEC, "configure",
+                      "(Landroid/media/MediaFormat;Landroid/view/Surface;Landroid/media/MediaCrypto;I)V", [media, 0, 0, 1])
+
+    def _capture_in_front(self) -> None:
+        """Android 11 lets the shell record only while it looks foreground."""
+        activity = JNI.call_static("android/app/IActivityManager$Stub", "asInterface",
+                                   "(Landroid/os/IBinder;)Landroid/app/IActivityManager;", [service("activity")])
+        intent = JNI.new("android/content/Intent", "(Ljava/lang/String;)V", [java_string(JNI, "android.intent.action.MAIN")])
+        JNI.call(intent, "android/content/Intent", "addCategory", "(Ljava/lang/String;)Landroid/content/Intent;",
+                 [java_string(JNI, "android.intent.category.LAUNCHER")])
+        JNI.call(intent, "android/content/Intent", "addFlags", "(I)Landroid/content/Intent;", [268435456])
+        JNI.call(intent, "android/content/Intent", "setClassName",
+                 "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                 [java_string(JNI, "com.android.shell"), java_string(JNI, "com.android.shell.HeapDumpActivity")])
+        start_activity(activity, intent, 0)
+        try:
+            for attempt in range(5):
+                time.sleep(0.1)
+                try:
+                    self._capture()
+                    return
+                except RuntimeError:
+                    if attempt == 4:
+                        raise
+        finally:
+            JNI.call_void(activity, "android/app/IActivityManager", "forceStopPackage", "(Ljava/lang/String;I)V",
+                          [java_string(JNI, "com.android.shell"), -2])
+
+    def _capture(self) -> None:
+        smallest = JNI.call_static_int(_RECORD, "getMinBufferSize", "(III)I", [48000, 12, 2])
+        format_builder = "android/media/AudioFormat$Builder"
+        shape = JNI.new(format_builder, "()V", [])
+        same = ")L" + format_builder + ";"
+        JNI.call(shape, format_builder, "setEncoding", "(I" + same, [2])
+        JNI.call(shape, format_builder, "setSampleRate", "(I" + same, [48000])
+        JNI.call(shape, format_builder, "setChannelMask", "(I" + same, [12])
+        layout = JNI.call(shape, format_builder, "build", "()Landroid/media/AudioFormat;", [])
+        cls = "android/media/AudioRecord$Builder"
+        builder = JNI.new(cls, "()V", [])
+        back = ")L" + cls + ";"
+        if sdk() >= 31:
+            JNI.call(builder, cls, "setContext", "(Landroid/content/Context;" + back, [shell_context()])
+        JNI.call(builder, cls, "setAudioSource", "(I" + back, [_REMOTE_SUBMIX])
+        JNI.call(builder, cls, "setAudioFormat", "(Landroid/media/AudioFormat;" + back, [layout])
+        if smallest > 0:
+            JNI.call(builder, cls, "setBufferSizeInBytes", "(I" + back, [smallest * 8])
+        recorder = JNI.call(builder, cls, "build", "()Landroid/media/AudioRecord;", [])
+        JNI.call_void(recorder, _RECORD, "startRecording", "()V", [])
+        self.recorder = JNI.global_ref(recorder)
+        self.timestamp = JNI.global_ref(JNI.new("android/media/AudioTimestamp", "()V", []))
+        self.direct = JNI.global_ref(JNI.new_direct_buffer(self.store, _CHUNK))
+
+    def _read(self, buffer: int) -> int:
+        got = JNI.call_int(self.recorder, _RECORD, "read", "(Ljava/nio/ByteBuffer;II)I", [buffer, _CHUNK, _NONBLOCKING])
+        if got < 0:
+            warn("audio read error " + str(got))
+            self.active = False
+            return 0
+        return got
+
+    def _stamp(self, size: int) -> int:
+        """Microseconds of the block just read, strictly increasing."""
+        pts = self.next_pts
+        status = JNI.call_int(self.recorder, _RECORD, "getTimestamp", "(Landroid/media/AudioTimestamp;I)I", [self.timestamp, 0])
+        if status == 0:
+            moment = JNI.get_long(self.timestamp, "android/media/AudioTimestamp", "nanoTime")
+            if moment != self.last_stamp:
+                self.last_stamp = moment
+                pts = moment // 1000
+        if pts == 0:
+            pts = JNI.call_static_long("java/lang/System", "nanoTime", "()J", []) // 1000
+        self.next_pts = pts + size * 1000000 // 192000
+        if self.previous_pts != 0 and pts < self.previous_pts + 21:
+            pts = self.previous_pts + 21
+        self.previous_pts = pts
+        return pts
+
+    def _header(self, mark: int, size: int) -> None:
+        for i in range(8):
+            mem.write_u8(self.head + i, (mark >> ((7 - i) * 8)) & 255)
+        for i in range(4):
+            mem.write_u8(self.head + 8 + i, (size >> ((3 - i) * 8)) & 255)
+        self.out.borrow(self.head, 12)
+
+    def pump(self) -> None:
+        """Call only when the outbox is empty."""
+        if not self.active:
+            return
+        JNI.push_frame()
+        try:
+            if self.opus:
+                self._feed()
+                self._drain()
+            else:
+                got = self._read(self.direct)
+                if got > 0:
+                    pts = self._stamp(got)
+                    if self.options.send_frame_meta:
+                        self._header(pts, got)
+                    self.out.borrow(self.store, got)
+        except RuntimeError as error:
+            warn("audio: " + str(error))
+            self.active = False
+            self.failed = self.opus
+        finally:
+            JNI.pop_frame()
+
+    def _feed(self) -> None:
+        if self.waiting_input < 0:
+            index = JNI.call_int(self.codec, _CODEC, "dequeueInputBuffer", "(J)I", [0])
+            if index < 0:
+                return
+            self.waiting_input = index
+        buffer = JNI.call(self.codec, _CODEC, "getInputBuffer", "(I)Ljava/nio/ByteBuffer;", [self.waiting_input])
+        got = self._read(buffer)
+        if got <= 0:
+            return
+        JNI.call_void(self.codec, _CODEC, "queueInputBuffer", "(IIIJI)V", [self.waiting_input, 0, got, self._stamp(got), 0])
+        self.waiting_input = -1
+
+    def _drain(self) -> None:
+        # one packet a turn: the payload is copied out so the buffer goes back at once
+        index = JNI.call_int(self.codec, _CODEC, "dequeueOutputBuffer", "(L" + _INFO + ";J)I", [self.buffer_info, 0])
+        if index < 0:
+            return
+        size = JNI.get_int(self.buffer_info, _INFO, "size")
+        flags = JNI.get_int(self.buffer_info, _INFO, "flags")
+        if size > 0:
+            buffer = JNI.call(self.codec, _CODEC, "getOutputBuffer", "(I)Ljava/nio/ByteBuffer;", [index])
+            address = JNI.direct_address(buffer) + JNI.get_int(self.buffer_info, _INFO, "offset")
+            config = (flags & 2) != 0
+            if config:
+                address, size = _opus_head(address, size)
+            if size > 0:
+                if self.options.send_frame_meta:
+                    mark = 1 << 62
+                    if not config:
+                        mark = self._packet_time()
+                        if (flags & 1) != 0:
+                            mark |= 1 << 61
+                    self._header(mark, size)
+                copy = mem.alloc(size)
+                for i in range(size):
+                    mem.write_u8(copy + i, mem.read_u8(address + i))
+                self.out.queue_owned(copy, size)
+        JNI.call_void(self.codec, _CODEC, "releaseOutputBuffer", "(IZ)V", [index, 0])
+
+    def _packet_time(self) -> int:
+        stamp = JNI.get_long(self.buffer_info, _INFO, "presentationTimeUs")
+        if not self.software_opus:
+            return stamp
+        # this encoder invents times from a sample count: keep its spacing, anchored to now
+        last = self.last_software
+        self.last_software = stamp
+        if last == 0:
+            return stamp
+        return JNI.call_static_long("java/lang/System", "nanoTime", "()J", []) // 1000 - (stamp - last)
+
+    def close(self) -> None:
+        for held, cls, method in [(self.recorder, _RECORD, "release"), (self.codec, _CODEC, "release")]:
+            if held != 0:
+                try:
+                    JNI.call_void(held, cls, method, "()V", [])
+                except RuntimeError:
+                    pass
+
+
+def _opus_head(address: int, size: int) -> tuple[int, int]:
+    """The `AOPUSHDR` section of the codec config: an 8-byte name, a u64 length, the data."""
+    marker = [65, 79, 80, 85, 83, 72, 68, 82]
+    for start in range(size - 15):
+        found = True
+        for i in range(8):
+            if mem.read_u8(address + start + i) != marker[i]:
+                found = False
+                break
+        if found:
+            length = 0
+            for i in range(8):
+                length |= mem.read_u8(address + start + 8 + i) << (i * 8)
+            if length > 0 and start + 16 + length <= size:
+                return (address + start + 16, length)
+    return (address, size)

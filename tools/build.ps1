@@ -25,8 +25,8 @@ Invoke-Step 'dexgen build' { & $Daomai build "$root\tools\dexgen\gen.tg" --path 
 Invoke-Step 'dexgen' { & "$work\gen.exe" "$out\classes.dex" }
 
 # libapp.so
-Copy-Item "$root\app\platform\*.tg", "$root\app\core\*.tg" $stage
-Copy-Item "$TigrAndroid\android" $stage -Recurse
+Copy-Item "$root\main.tg" $stage
+Copy-Item "$root\app", "$TigrAndroid\android" $stage -Recurse
 [IO.File]::WriteAllText("$stage\tigr.toml", "[package]`nname = `"tigragent`"`nversion = `"0.1.0`"`n`n[[lib]]`nname = `"app`"`npath = `"main.tg`"`n")
 Invoke-Step 'libapp.so' { & $Daomai build --manifest-path "$stage\tigr.toml" --lib --target=android-arm64 --release -o "$out\lib\arm64-v8a\libapp.so" }
 

@@ -2,6 +2,8 @@ work/
 modules/
 __tgcache__/
 *.exe
+*.zip
+*.log
 *.apk
 *.jks
 *.keystore

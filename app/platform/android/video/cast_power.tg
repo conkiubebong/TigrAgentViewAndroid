@@ -1,0 +1,85 @@
+"""Whether the screen is on, and switching the panel off while streaming."""
+
+from android.jni import Jni
+from app.platform.android.video.cast_log import info, warn
+from app.platform.android.device.display import binder_interface, sdk
+from app.platform.android.base.platform_jni import JNI, java_string, text_of
+
+_SURFACE = "android/view/SurfaceControl"
+
+
+class ScreenPower:
+    forced_off: bool          # the panel was switched off on request
+    applied: int              # last mode set, -1 unknown
+
+    def __init__(self):
+        self.forced_off = False
+        self.applied = -1
+
+    def interactive(self) -> bool:
+        manager = binder_interface("android/os/IPowerManager", "power")
+        if sdk() >= 34:
+            return JNI.call_bool(manager, "android/os/IPowerManager", "isDisplayInteractive", "(I)Z", [0])
+        return JNI.call_bool(manager, "android/os/IPowerManager", "isInteractive", "()Z", [])
+
+    def _display_tokens(self) -> tuple[str, list[int]]:
+        """(class holding the token calls, physical display ids)."""
+        try:
+            ids = JNI.call_static(_SURFACE, "getPhysicalDisplayIds", "()[J", [])
+            return (_SURFACE, JNI.long_array(ids))
+        except RuntimeError:
+            if sdk() < 34:
+                raise
+        control = "com/android/server/display/DisplayControl"
+        self._load_display_control()
+        ids = JNI.call_static(control, "getPhysicalDisplayIds", "()[J", [])
+        return (control, JNI.long_array(ids))
+
+    def _load_display_control(self) -> None:
+        """Android 14 moved the calls into services.jar; load it and its library."""
+        name = "com/android/server/display/DisplayControl"
+        if name in JNI.classes:
+            return
+        path = JNI.call_static("java/lang/System", "getenv", "(Ljava/lang/String;)Ljava/lang/String;",
+                               [java_string(JNI, "SYSTEMSERVERCLASSPATH")])
+        parent = JNI.call_static("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;", [])
+        loader = JNI.call_static("com/android/internal/os/ClassLoaderFactory", "createClassLoader",
+                                 "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;IZLjava/lang/String;)Ljava/lang/ClassLoader;",
+                                 [path, 0, 0, parent, 0, 1, 0])
+        loaded = JNI.call(loader, "java/lang/ClassLoader", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;",
+                          [java_string(JNI, "com.android.server.display.DisplayControl")])
+        runtime = JNI.call_static("java/lang/Runtime", "getRuntime", "()Ljava/lang/Runtime;", [])
+        JNI.call_void(runtime, "java/lang/Runtime", "loadLibrary0", "(Ljava/lang/Class;Ljava/lang/String;)V",
+                      [loaded, java_string(JNI, "android_servers")])
+        JNI.classes[name] = JNI.global_ref(loaded)
+
+    def set(self, on: bool) -> None:
+        wanted = 1 if on else 0
+        if self.applied == wanted:
+            return
+        mode = 2 if on else 0
+        release = sdk()
+        setter = "(Landroid/os/IBinder;I)V"
+        try:
+            if release < 29:
+                token = JNI.call_static(_SURFACE, "getBuiltInDisplay", "(I)Landroid/os/IBinder;", [0])
+                JNI.call_static_void(_SURFACE, "setDisplayPowerMode", setter, [token, mode])
+            else:
+                brand = JNI.static_object("android/os/Build", "BRAND", "Ljava/lang/String;")
+                honor = release >= 34 and text_of(JNI, brand).lower() == "honor"
+                if honor:
+                    token = JNI.call_static(_SURFACE, "getInternalDisplayToken", "()Landroid/os/IBinder;", [])
+                    JNI.call_static_void(_SURFACE, "setDisplayPowerMode", setter, [token, mode])
+                else:
+                    owner, ids = self._display_tokens()
+                    if len(ids) == 0:
+                        raise RuntimeError("no physical display")
+                    for number in ids:
+                        token = JNI.call_static(owner, "getPhysicalDisplayToken", "(J)Landroid/os/IBinder;", [number])
+                        JNI.call_static_void(_SURFACE, "setDisplayPowerMode", setter, [token, mode])
+        except RuntimeError as error:
+            warn("could not set the display power: " + str(error))
+            return
+        self.applied = wanted
+        self.forced_off = not on
+        info("Device display turned " + ("on" if on else "off"))

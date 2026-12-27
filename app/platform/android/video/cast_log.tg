@@ -1,0 +1,46 @@
+"""`[server] LEVEL: message` on stdout or stderr, as the host expects."""
+
+from android.log import log_error
+from app.platform.android.video.cast_net import print_line
+
+_LEVELS = ["verbose", "debug", "info", "warn", "error"]
+
+
+class Threshold:
+    rank: int
+
+    def __init__(self):
+        self.rank = 1
+
+
+THRESHOLD = Threshold()
+
+
+def set_level(name: str) -> None:
+    for i in range(len(_LEVELS)):
+        if _LEVELS[i] == name:
+            THRESHOLD.rank = i
+
+
+def _line(rank: int, text: str) -> None:
+    if rank < THRESHOLD.rank:
+        return
+    name = _LEVELS[rank]
+    print_line(2 if rank >= 3 else 1, "[server] " + name.upper() + ": " + text)
+
+
+def debug(text: str) -> None:
+    _line(1, text)
+
+
+def info(text: str) -> None:
+    _line(2, text)
+
+
+def warn(text: str) -> None:
+    _line(3, text)
+
+
+def error(text: str) -> None:
+    log_error("server: " + text)
+    _line(4, text)

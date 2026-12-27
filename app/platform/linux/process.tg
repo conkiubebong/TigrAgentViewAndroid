@@ -1,0 +1,241 @@
+"""Child processes in their own group, and the monotonic clock."""
+
+import mem
+from app.platform.linux.fd import close, close_on_exec, EAGAIN, EINTR, errno, set_nonblocking
+from app.platform.linux.files import open_path, open_read, read_text
+from app.platform.linux.memory import c_string
+
+
+@extern("C", dll="libc.so", name="read")
+def _read(fd: i32, buf: int, size: usize) -> isize:
+    pass
+
+
+@extern("C", dll="libc.so", name="clock_gettime")
+def _clock_gettime(clock: i32, out: list[int]) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="fork")
+def _fork() -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="execve")
+def _execve(path: int, argv: int, envp: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="_exit")
+def _exit_now(status: i32) -> None:
+    pass
+
+
+@extern("C", dll="libc.so", name="pipe")
+def _pipe(fds: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="dup2")
+def _dup2(source: i32, target: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="setpgid")
+def _setpgid(pid: i32, group: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="kill")
+def _kill(pid: i32, signal: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="waitpid")
+def _waitpid(pid: i32, status: int, options: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="signal")
+def _signal(number: i32, handler: int) -> int:
+    pass
+
+
+class Child:
+    """A process in its own group; out and err are non-blocking pipes (-1 when
+    not captured)."""
+    pid: int
+    out: int
+    err: int
+    exited: bool
+    status: int
+
+    def __init__(self):
+        self.pid = -1
+        self.out = -1
+        self.err = -1
+        self.exited = False
+        self.status = -1
+
+    def poll(self) -> bool:
+        """True once the process has ended (`status` is its exit code)."""
+        if self.exited:
+            return True
+        if self.pid <= 0:
+            self.exited = True
+            return True
+        block = mem.alloc(8)
+        got = int(_waitpid(i32(self.pid), block, i32(1)))
+        raw = mem.read_u32(block)
+        mem.free(block)
+        if got == self.pid:
+            self.exited = True
+            self.status = (raw >> 8) & 255 if (raw & 127) == 0 else -1
+        elif got < 0:
+            self.exited = True
+        return self.exited
+
+    def kill_group(self) -> None:
+        if self.pid > 0:
+            _kill(i32(-self.pid), i32(9))
+
+    def close(self) -> None:
+        """Kills what is left, reaps and closes the pipes."""
+        if not self.exited:
+            self.kill_group()
+            if self.pid > 0:
+                block = mem.alloc(8)
+                _waitpid(i32(self.pid), block, i32(0))
+                mem.free(block)
+                self.exited = True
+        close(self.out)
+        close(self.err)
+        self.out = -1
+        self.err = -1
+
+
+def _pointers(items: list[str]) -> int:
+    table = mem.alloc((len(items) + 1) * 8)
+    for i in range(len(items)):
+        mem.write_u64(table + i * 8, c_string(items[i]))
+    mem.write_u64(table + len(items) * 8, 0)
+    return table
+
+
+def _free_pointers(table: int, count: int) -> None:
+    for i in range(count):
+        mem.free(mem.read_u64(table + i * 8))
+    mem.free(table)
+
+
+def environment() -> list[str]:
+    out: list[str] = []
+    text = read_text("/proc/self/environ", 262144)
+    for item in text.split(chr(0)):
+        if item != "":
+            out.append(item)
+    return out
+
+
+def spawn(program: str, args: list[str], extra_env: list[str], capture: bool, output_path: str = "") -> Child:
+    """Runs `program` (a full path). Without `capture`, output goes to
+    `output_path` (appended) or to /dev/null."""
+    child = Child()
+    env: list[str] = []
+    for item in environment():
+        keep = True
+        for extra in extra_env:
+            if item.startswith(extra.split("=")[0] + "="):
+                keep = False
+        if keep:
+            env.append(item)
+    for extra in extra_env:
+        env.append(extra)
+    argv: list[str] = [program]
+    for item in args:
+        argv.append(item)
+    path = c_string(program)
+    argv_table = _pointers(argv)
+    env_table = _pointers(env)
+    pipes = mem.alloc(16)
+    out_read = -1
+    out_write = -1
+    err_read = -1
+    err_write = -1
+    if capture:
+        _pipe(pipes)
+        out_read = mem.read_u32(pipes)
+        out_write = mem.read_u32(pipes + 4)
+        _pipe(pipes)
+        err_read = mem.read_u32(pipes)
+        err_write = mem.read_u32(pipes + 4)
+        close_on_exec(out_read)
+        close_on_exec(err_read)
+    else:
+        target = output_path if output_path != "" else "/dev/null"
+        out_write = open_path(target, 1 | 64 | 1024, 420)
+        err_write = out_write
+    null = open_read("/dev/null")
+    pid = int(_fork())
+    if pid == 0:
+        _setpgid(i32(0), i32(0))
+        _dup2(i32(null), i32(0))
+        _dup2(i32(out_write), i32(1))
+        _dup2(i32(err_write), i32(2))
+        _execve(path, argv_table, env_table)
+        _exit_now(i32(127))
+    close(null)
+    close(out_write)
+    if err_write != out_write:
+        close(err_write)
+    if pid > 0:
+        _setpgid(i32(pid), i32(pid))
+        child.pid = pid
+        child.out = out_read
+        child.err = err_read
+        if capture:
+            set_nonblocking(out_read)
+            set_nonblocking(err_read)
+    else:
+        child.exited = True
+        close(out_read)
+        close(err_read)
+    mem.free(pipes)
+    mem.free(path)
+    _free_pointers(argv_table, len(argv))
+    _free_pointers(env_table, len(env))
+    return child
+
+
+def ignore_signals() -> None:
+    """A lost adb session or a closed pipe must not end the agent."""
+    _signal(i32(1), 1)
+    _signal(i32(13), 1)
+
+
+def read_pipe(fd: int, address: int, size: int) -> int:
+    """Bytes read; 0 when nothing waits; -1 at the end."""
+    got = int(_read(i32(fd), address, usize(size)))
+    if got > 0:
+        return got
+    if got == 0:
+        return -1
+    error = errno()
+    return 0 if error == EAGAIN or error == EINTR else -1
+
+
+def _clock(which: int) -> int:
+    block: list[int] = [0, 0]
+    _clock_gettime(i32(which), block)
+    seconds = block[0]
+    nanos = block[1]
+    return seconds * 1000000 + nanos // 1000
+
+
+def mono_us() -> int:
+    """CLOCK_MONOTONIC: the clock of the video pts."""
+    return _clock(1)
+
+
+def now_ms() -> int:
+    return _clock(1) // 1000

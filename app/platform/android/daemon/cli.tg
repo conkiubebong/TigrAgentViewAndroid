@@ -1,0 +1,135 @@
+"""The one-shot verbs of `app_process ... com.daomai.agent.Main`."""
+
+import mem
+from app.platform.android.device.bitmap import decode_base64
+from app.platform.android.device.clipboard import get_text, set_text
+from app.core.auto.command import number, whole
+from app.platform.android.daemon.commands import Commands
+from app.platform.android.device.input import key_combo, swipe, touch
+from app.platform.android.device.installer import install
+from app.platform.android.device.layout import AUTOMATION
+from app.platform.android.device.settings import add_wifi, set_clock, set_locale
+from app.platform.android.base.platform_jni import JNI, bytes_of
+from app.platform.android.daemon.server import serve
+from app.platform.android.base.unix_socket import write_all
+
+_CTRL = 12288          # META_CTRL_ON | META_CTRL_LEFT_ON
+_KEY_A = 29
+_KEY_V = 50
+_KEY_DEL = 67
+
+_USAGE = "usage: -server [name] | -auto <line> | -touch x y [ms repeat gap jitter random] | -swipe x1 y1 x2 y2 [ms steps radius random] | -layout [fields] | -screenshot [base64] [x1 y1 x2 y2] | -readClipboard | -paste <base64> | -keyCombo meta key | -wifi ssid security password [ip gateway dns connect] | -install apk... | -clock millis zone | -locale ll-CC"
+
+
+def _paste(encoded: str) -> None:
+    """`~CLEAR~` empties the focused field; any other text is pasted into it."""
+    blob = bytes_of(JNI, decode_base64(encoded))
+    raw: list[u8] = []
+    for i in range(blob.size):
+        raw.append(u8(mem.read_u8(blob.data + i)))
+    blob.free()
+    text = raw.decode_utf8()
+    if "~CLEAR~" in text:
+        key_combo(_CTRL, _KEY_A)
+        key_combo(_CTRL, _KEY_DEL)
+        return
+    ok = set_text(text.replace("\\n", "\n"))
+    key_combo(_CTRL, _KEY_V)
+    print("Copy text:" + ("true" if ok else "false"))
+
+
+def _screenshot(words: list[str]) -> None:
+    """`-screenshot base64 ...` prints one base64 line; without the word, raw PNG."""
+    commands = Commands()
+    request: list[str] = ["screenshot"]
+    if len(words) >= 6:
+        for i in range(2, 6):
+            word = words[i]
+            request.append(word)
+    answer = commands.reply(" ".join(request))
+    if commands.large.data == 0:
+        print(answer)
+    elif len(words) >= 2 and words[1].lower() == "base64":
+        write_all(1, commands.large.data, commands.large.size)
+        print("")
+    else:
+        data = bytes_of(JNI, decode_base64(_blob_text(commands)))
+        write_all(1, data.data, data.size)
+        data.free()
+    commands.large.free()
+    commands.idle()
+
+
+def _blob_text(commands: Commands) -> str:
+    raw: list[u8] = []
+    for i in range(commands.large.size):
+        raw.append(u8(mem.read_u8(commands.large.data + i)))
+    return raw.decode_utf8()
+
+
+def _word(words: list[str], at: int) -> str:
+    if at >= len(words):
+        return ""
+    word = words[at]
+    return word
+
+
+def run(words: list[str]) -> None:
+    try:
+        _verb(words)
+    finally:
+        AUTOMATION.close()
+
+
+def _verb(words: list[str]) -> None:
+    verb = words[0] if len(words) > 0 else ""
+    if verb == "-server":
+        serve(words[1] if len(words) > 1 else "daomai")
+    elif verb == "-auto":
+        commands = Commands()
+        line = " ".join(words[1:])
+        answer = commands.reply(line) if len(line.strip()) > 0 else "err unknown command: "
+        if commands.large.data != 0:
+            write_all(1, commands.large.data, commands.large.size)
+            commands.large.free()
+        print(answer)
+        commands.idle()
+    elif verb == "-touch" and len(words) >= 3:
+        radius = number(words, 6, 0.0)
+        if len(words) >= 8 and words[7].lower() != "true":
+            radius = 0.0
+        touch(number(words, 1, 0.0), number(words, 2, 0.0), whole(words, 3, 40), whole(words, 4, 1), whole(words, 5, 0), radius)
+    elif verb == "-swipe" and len(words) >= 5:
+        radius = number(words, 7, 0.0)
+        if len(words) < 9 or words[8].lower() != "true":
+            radius = 0.0
+        swipe(number(words, 1, 0.0), number(words, 2, 0.0), number(words, 3, 0.0), number(words, 4, 0.0),
+              whole(words, 5, 500), whole(words, 6, 10), radius)
+    elif verb == "-wifi":
+        print(add_wifi(_word(words, 1), _word(words, 2), _word(words, 3), _word(words, 4), _word(words, 5), _word(words, 6), _word(words, 7) == "connect"))
+    elif verb == "-install":
+        paths: list[str] = []
+        for i in range(1, len(words)):
+            path = words[i]
+            paths.append(path)
+        print(install(paths))
+    elif verb == "-clock":
+        print(set_clock(_word(words, 1), _word(words, 2)))
+    elif verb == "-locale":
+        print(set_locale(_word(words, 1)))
+    elif verb == "-layout":
+        commands = Commands()
+        print(commands.reply("layout " + words[1] if len(words) > 1 else "layout"))
+    elif verb == "-screenshot":
+        _screenshot(words)
+    elif verb == "-readClipboard":
+        text = get_text()
+        print(text if len(text) > 0 else "null")
+    elif verb == "-paste" and len(words) >= 2:
+        _paste(words[1])
+        print("ok")
+    elif verb == "-keyCombo" and len(words) >= 3:
+        key_combo(whole(words, 1, 0), whole(words, 2, 0))
+        print("ok")
+    else:
+        print(_USAGE)

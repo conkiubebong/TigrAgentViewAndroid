@@ -1,0 +1,421 @@
+"""The screen as an H.264 stream: encoder, mirrored display and framing."""
+
+import mem
+import time
+from android.jni import Jni, jfloat
+from app.platform.android.video.cast_log import debug, info, warn
+from app.platform.android.video.cast_net import Outbox, big_endian
+from app.platform.android.device.display import DisplaySize, VirtualScreen, display_size, sdk
+from app.platform.android.base.platform_jni import JNI, java_string, text_of
+from app.core.video.scr_options import Options
+from app.core.video.scr_size import *
+
+_CODEC = "android/media/MediaCodec"
+_FORMAT = "android/media/MediaFormat"
+_INFO = "android/media/MediaCodec$BufferInfo"
+_MIME = "video/avc"
+_H264_ID = 1748121140          # "h264"
+_FLAG_KEY = 1
+_FLAG_CONFIG = 2
+_FLAG_END = 4
+
+RESET_DISPLAY = 2
+RESET_CLIENT = 4
+
+
+class BitrateAdjuster:
+    """Exynos encoders miss their target bitrate; steer the requested one."""
+    target: int
+    deviation: int
+    elapsed: int
+    exponent: int
+    applied: int
+
+    def __init__(self):
+        self.target = 0
+        self.deviation = 0
+        self.elapsed = 0
+        self.exponent = 0
+        self.applied = 0
+
+    def set_target(self, bits: int, fps: int) -> None:
+        wanted = max(1, bits * 30 // (fps if fps > 0 else 30))
+        if self.target > 0 and wanted < self.target:
+            self.deviation = self.deviation * wanted // self.target
+        self.target = wanted
+
+    def rate(self) -> int:
+        value = float(self.target)
+        step = 1.0717734625362931 if self.exponent >= 0 else 0.9330329915368074    # 4 ** (+-1/20)
+        for i in range(abs(self.exponent)):
+            value *= step
+        return int(value)
+
+    def frame(self, size: int) -> None:
+        budget = self.target // 8
+        self.deviation += size - budget // 30
+        self.elapsed += 1000 // 30
+        self.deviation = max(-3 * budget, min(3 * budget, self.deviation))
+        if self.elapsed <= 3000 or budget <= 0:
+            return
+        if self.deviation > budget:
+            self.exponent = max(self.exponent - (self.deviation + budget // 2) // budget, -20)
+            self.deviation = budget
+        elif self.deviation < -budget:
+            self.exponent = min(self.exponent + (-self.deviation + budget // 2) // budget, 20)
+            self.deviation = -budget
+        self.elapsed = 0
+
+
+class Video:
+    options: Options
+    out: Outbox
+    codec: int              # global references
+    buffer_info: int
+    screen: VirtualScreen
+    surface: int
+    capabilities: int
+    limits: Limits
+    tier: int               # how many option groups have been dropped
+    failures: int
+    delivered: bool         # a picture has left the encoder at least once
+    running: bool
+    reset_flags: int
+    held: int               # output buffer index being sent, -1 = none
+    head: int               # 12-byte packet header
+    width: int              # of the running session
+    height: int
+    display: DisplaySize
+    max_size: int
+    bitrate: int
+    fps: int
+    adjuster: BitrateAdjuster
+    exynos: bool
+    intra_refresh: bool
+    last_output: float
+
+    def __init__(self, options: Options, out: Outbox):
+        self.options = options
+        self.out = out
+        self.codec = 0
+        self.buffer_info = 0
+        self.screen = VirtualScreen()
+        self.surface = 0
+        self.capabilities = 0
+        self.limits = Limits(16, 2, 4096, 2, 0)
+        self.tier = 0
+        self.failures = 0
+        self.delivered = False
+        self.running = False
+        self.reset_flags = 0
+        self.held = -1
+        self.head = mem.alloc(16)
+        self.width = 0
+        self.height = 0
+        self.display = DisplaySize(0, 0, 0, 0)
+        self.max_size = options.max_size
+        self.bitrate = options.video_bit_rate
+        self.fps = int(options.max_fps)
+        self.adjuster = BitrateAdjuster()
+        self.exynos = False
+        self.intra_refresh = False
+        self.last_output = 0.0
+
+    # ── encoder ─────────────────────────────────────────────────────────────
+
+    def open(self) -> None:
+        if self.options.video_encoder != "":
+            codec = JNI.call_static(_CODEC, "createByCodecName", "(Ljava/lang/String;)Landroid/media/MediaCodec;",
+                                    [java_string(JNI, self.options.video_encoder)])
+        else:
+            codec = JNI.call_static(_CODEC, "createEncoderByType", "(Ljava/lang/String;)Landroid/media/MediaCodec;",
+                                    [java_string(JNI, _MIME)])
+        self.codec = JNI.global_ref(codec)
+        self.buffer_info = JNI.global_ref(JNI.new(_INFO, "()V", []))
+        name = text_of(JNI, JNI.call(self.codec, _CODEC, "getName", "()Ljava/lang/String;", [])).lower()
+        info("Using video encoder: '" + name + "'")
+        if "qti" in name or "qcom" in name:
+            self.limits.min_short_side = 192
+        if "omx" in name and "qcom" in name:
+            self.tier = 1
+        self.intra_refresh = self.options.daomai_large and "c2.qti" in name
+        self.exynos = "exynos" in name
+        self._read_capabilities()
+        self.out.add([104, 50, 54, 52])               # "h264", once
+
+    def _read_capabilities(self) -> None:
+        details = JNI.call(self.codec, _CODEC, "getCodecInfo", "()Landroid/media/MediaCodecInfo;", [])
+        kind = JNI.call(details, "android/media/MediaCodecInfo", "getCapabilitiesForType",
+                        "(Ljava/lang/String;)Landroid/media/MediaCodecInfo$CodecCapabilities;", [java_string(JNI, _MIME)])
+        video = "android/media/MediaCodecInfo$VideoCapabilities"
+        found = JNI.call(kind, "android/media/MediaCodecInfo$CodecCapabilities", "getVideoCapabilities",
+                         "()L" + video + ";", [])
+        self.capabilities = JNI.global_ref(found)
+        align = max(JNI.call_int(found, video, "getWidthAlignment", "()I", []),
+                    JNI.call_int(found, video, "getHeightAlignment", "()I", []))
+        self.limits.align = max(16, align)
+        widths = JNI.call(found, video, "getSupportedWidths", "()Landroid/util/Range;", [])
+        heights = JNI.call(found, video, "getSupportedHeights", "()Landroid/util/Range;", [])
+        self.limits.major_upper = max(_bound(widths, "getUpper"), _bound(heights, "getUpper"))
+        lowest = min(_bound(widths, "getLower"), _bound(heights, "getLower"))
+        self.limits.major_lower = lowest
+        self.limits.minor_lower = lowest
+
+    def _supported(self, width: int, height: int) -> bool:
+        return JNI.call_bool(self.capabilities, "android/media/MediaCodecInfo$VideoCapabilities",
+                             "isSizeSupported", "(II)Z", [width, height])
+
+    def _pick_size(self, display: DisplaySize, max_size: int) -> tuple[int, int]:
+        found, shrinking = candidates(display.width, display.height, max_size, self.limits)
+        best = Candidate(0, 0, 1000.0)
+        for i in range(shrinking):
+            item = found[i]
+            if not self._supported(item.width, item.height):
+                continue
+            if item.error <= GOOD_ERROR:
+                return (item.width, item.height)
+            if item.error < best.error:
+                best = item
+        for i in range(shrinking, len(found)):
+            item = found[i]
+            if item.error <= GOOD_ERROR and self._supported(item.width, item.height):
+                return (item.width, item.height)
+        if best.width > 0:
+            return (best.width, best.height)
+        # nothing on the ratio: the largest size the encoder takes at all
+        a = self.limits.align
+        major = max(display.width, display.height)
+        limit = min(major, self.limits.major_upper)
+        if max_size > 0:
+            limit = min(limit, max_size)
+        n = limit // a
+        while n > 1:
+            width = display.width * (n * a) // major // a * a
+            height = display.height * (n * a) // major // a * a
+            if width > 0 and height > 0 and self._supported(width, height):
+                return (width, height)
+            n -= 1
+        raise RuntimeError("no video size the encoder accepts")
+
+    def _set(self, media: int, key: str, value: int) -> None:
+        JNI.call_void(media, _FORMAT, "setInteger", "(Ljava/lang/String;I)V", [java_string(JNI, key), value])
+
+    def _format(self, width: int, height: int) -> int:
+        media = JNI.new(_FORMAT, "()V", [])
+        release = sdk()
+        JNI.call_void(media, _FORMAT, "setString", "(Ljava/lang/String;Ljava/lang/String;)V",
+                      [java_string(JNI, "mime"), java_string(JNI, _MIME)])
+        rate = self.bitrate
+        if self.exynos:
+            self.adjuster.set_target(self.bitrate, self.fps)
+            rate = self.adjuster.rate()
+        self.adjuster.applied = rate
+        self._set(media, "bitrate", rate)
+        self._set(media, "frame-rate", 30 if self.exynos else (self.fps if self.fps > 0 else 60))
+        self._set(media, "color-format", 2130708361)                # surface
+        if release >= 24:
+            self._set(media, "color-range", 2)
+        self._set(media, "i-frame-interval", 10)
+        JNI.call_void(media, _FORMAT, "setLong", "(Ljava/lang/String;J)V",
+                      [java_string(JNI, "repeat-previous-frame-after"), 100000])
+        if release >= 23:
+            self._set(media, "priority", 0)
+        if release >= 26:
+            self._set(media, "latency", 1)
+        if self.fps > 0:
+            JNI.call_void(media, _FORMAT, "setFloat", "(Ljava/lang/String;F)V",
+                          [java_string(JNI, "max-fps-to-encoder"), jfloat(float(self.fps))])
+        for option in self.options.video_codec_options:
+            key = option.key
+            if self.tier >= 1 and (key == "profile" or key == "level"):
+                continue
+            if self.tier >= 2 and key in ["color-standard", "color-transfer", "color-range", "repeat-previous-frame-after"]:
+                continue
+            self._typed(media, key, option.kind, option.value)
+        if self.intra_refresh and self.tier == 0:
+            self._set(media, "intra-refresh-period", 30)
+            self._set(media, "i-frame-interval", 60)
+        self._set(media, "width", width)
+        self._set(media, "height", height)
+        return media
+
+    def _typed(self, media: int, key: str, kind: str, value: str) -> None:
+        name = java_string(JNI, key)
+        if kind == "string":
+            JNI.call_void(media, _FORMAT, "setString", "(Ljava/lang/String;Ljava/lang/String;)V", [name, java_string(JNI, value)])
+        elif kind == "float":
+            JNI.call_void(media, _FORMAT, "setFloat", "(Ljava/lang/String;F)V", [name, jfloat(float(value))])
+        elif kind == "long":
+            JNI.call_void(media, _FORMAT, "setLong", "(Ljava/lang/String;J)V", [name, int(value)])
+        else:
+            JNI.call_void(media, _FORMAT, "setInteger", "(Ljava/lang/String;I)V", [name, int(value)])
+
+    # ── session ─────────────────────────────────────────────────────────────
+
+    def start(self) -> None:
+        """A new session: size, encoder, mirrored display, session header."""
+        self.reset_flags = 0
+        self.display = display_size()
+        width, height = self._pick_size(self.display, self.max_size)
+        self.width = width
+        self.height = height
+        media = self._format(width, height)
+        JNI.call_void(self.codec, _CODEC, "configure",
+                      "(Landroid/media/MediaFormat;Landroid/view/Surface;Landroid/media/MediaCrypto;I)V", [media, 0, 0, 1])
+        surface = JNI.call(self.codec, _CODEC, "createInputSurface", "()Landroid/view/Surface;", [])
+        self.surface = JNI.global_ref(surface)
+        self.screen.open("scrcpy", self.display, width, height, self.surface)
+        JNI.call_void(self.codec, _CODEC, "start", "()V", [])
+        self.running = True
+        self.last_output = time.time()
+        debug("video " + str(width) + "x" + str(height))
+        if self.options.send_stream_meta:
+            header: list[int] = []
+            big_endian(header, 2147483648, 4)
+            big_endian(header, width, 4)
+            big_endian(header, height, 4)
+            self.out.add(header)
+
+    def stop(self) -> None:
+        """Ends the session; safe after a failed start."""
+        self.held = -1
+        self.running = False
+        for name in ["stop", "reset"]:
+            try:
+                JNI.call_void(self.codec, _CODEC, name, "()V", [])
+            except RuntimeError:
+                pass
+        if self.surface != 0:
+            JNI.call_void(self.surface, "android/view/Surface", "release", "()V", [])
+            JNI.drop_global(self.surface)
+            self.surface = 0
+
+    def close(self) -> None:
+        self.screen.close()
+        if self.codec != 0:
+            try:
+                JNI.call_void(self.codec, _CODEC, "release", "()V", [])
+            except RuntimeError:
+                pass
+
+    def failed(self, reason: str) -> None:
+        """Chooses what to change before the next attempt, or raises."""
+        warn("video encoder error: " + reason)
+        self.stop()
+        if not self.delivered and self.tier < 2:
+            self.tier += 1
+            return
+        self.failures += 1
+        if self.delivered and self.failures < 3:
+            time.sleep(0.05)
+            return
+        if not self.options.downsize_on_error or self.failures >= 3:
+            raise RuntimeError("video encoding failed: " + reason)
+        smaller = smaller_max_size(max(self.width, self.height))
+        if smaller == 0:
+            raise RuntimeError("video encoding failed: " + reason)
+        info("Retrying with -m" + str(smaller))
+        self.max_size = smaller
+
+    # ── output ──────────────────────────────────────────────────────────────
+
+    def _packet(self, mark: int, size: int) -> None:
+        for i in range(8):
+            mem.write_u8(self.head + i, (mark >> ((7 - i) * 8)) & 255)
+        for i in range(4):
+            mem.write_u8(self.head + 8 + i, (size >> ((3 - i) * 8)) & 255)
+        self.out.borrow(self.head, 12)
+
+    def pump(self, wait_us: int) -> None:
+        """Moves one encoded picture into the outbox, waiting up to `wait_us` for
+        it; returns as soon as there is one. Call only when the outbox is empty."""
+        if self.held >= 0:
+            JNI.call_void(self.codec, _CODEC, "releaseOutputBuffer", "(IZ)V", [self.held, 0])
+            self.held = -1
+        index = JNI.call_int(self.codec, _CODEC, "dequeueOutputBuffer", "(L" + _INFO + ";J)I", [self.buffer_info, wait_us])
+        if index < 0:
+            if index == -1 and self.options.video_heartbeat and self.options.send_frame_meta:
+                if time.time() - self.last_output >= 2.0:
+                    self.last_output = time.time()
+                    self._packet(1 << 60, 0)
+            return
+        size = JNI.get_int(self.buffer_info, _INFO, "size")
+        flags = JNI.get_int(self.buffer_info, _INFO, "flags")
+        self.held = index
+        self.last_output = time.time()
+        if size <= 0:
+            return
+        buffer = JNI.call(self.codec, _CODEC, "getOutputBuffer", "(I)Ljava/nio/ByteBuffer;", [index])
+        address = JNI.direct_address(buffer) + JNI.get_int(self.buffer_info, _INFO, "offset")
+        config = (flags & _FLAG_CONFIG) != 0
+        if not config:
+            self.delivered = True
+            self.failures = 0
+            if self.exynos:
+                self._steer(size)
+        if self.options.send_frame_meta:
+            mark = 1 << 62
+            if not config:
+                mark = JNI.get_long(self.buffer_info, _INFO, "presentationTimeUs")
+                if (flags & _FLAG_KEY) != 0:
+                    mark |= 1 << 61
+            self._packet(mark, size)
+        self.out.borrow(address, size)
+
+    def _steer(self, size: int) -> None:
+        self.adjuster.frame(size)
+        wanted = self.adjuster.rate()
+        if abs(wanted - self.adjuster.applied) > self.adjuster.applied // 50:
+            if self.set_parameter("video-bitrate", wanted):
+                self.adjuster.applied = wanted
+
+    # ── requests from the PC ────────────────────────────────────────────────
+
+    def set_parameter(self, key: str, value: int) -> bool:
+        if not self.running:
+            return False
+        try:
+            bundle = JNI.new("android/os/Bundle", "()V", [])
+            JNI.call_void(bundle, "android/os/Bundle", "putInt", "(Ljava/lang/String;I)V", [java_string(JNI, key), value])
+            JNI.call_void(self.codec, _CODEC, "setParameters", "(Landroid/os/Bundle;)V", [bundle])
+            return True
+        except RuntimeError:
+            return False
+
+    def set_bitrate(self, bits: int) -> None:
+        if bits <= 0:
+            return
+        self.bitrate = bits
+        if self.exynos:
+            self.adjuster.set_target(bits, self.fps)
+            bits = self.adjuster.rate()
+        if self.set_parameter("video-bitrate", bits):
+            self.adjuster.applied = bits
+        else:
+            self.reset_flags |= RESET_CLIENT
+
+    def change(self, max_size: int, bits: int, fps: int) -> None:
+        """Message 100: 0 keeps a setting. Restarts only when the size or rate of
+        frames changes, or the bitrate cannot be changed live."""
+        new_fps = fps if fps > 0 else self.fps
+        same_fps = new_fps == self.fps
+        self.fps = new_fps
+        if bits > 0:
+            self.bitrate = bits
+        if max_size > 0:
+            self.max_size = max_size
+            width, height = self._pick_size(self.display, max_size)
+            if width == self.width and height == self.height and same_fps:
+                if bits <= 0 or self.set_parameter("video-bitrate", bits):
+                    return
+        self.reset_flags |= RESET_CLIENT
+
+    def watch_display(self) -> None:
+        now = display_size()
+        if now.width != self.display.width or now.height != self.display.height or now.rotation != self.display.rotation:
+            self.reset_flags |= RESET_DISPLAY
+
+
+def _bound(span: int, method: str) -> int:
+    value = JNI.call(span, "android/util/Range", method, "()Ljava/lang/Comparable;", [])
+    return JNI.call_int(value, "java/lang/Integer", "intValue", "()I", [])

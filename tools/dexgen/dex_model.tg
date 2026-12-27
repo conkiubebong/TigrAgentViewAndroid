@@ -1,0 +1,41 @@
+"""The classes to write: names, access flags and which body each method gets."""
+
+NATIVE = 0             # no code; bound with RegisterNatives
+SUPER_INIT = 1         # <init>(args) that calls super.<init>(args)
+LOAD_INSTALLED = 2     # <clinit>: System.loadLibrary("app")
+LOAD_CLASSPATH = 3     # <clinit>: System.load(CLASSPATH + "!/lib/<abi>/libapp.so")
+
+PUBLIC = 1
+STATIC = 8
+NATIVE_FLAG = 256
+CONSTRUCTOR = 65536
+
+
+class DexMethod:
+    name: str
+    ret: str
+    params: list[str]
+    access: int
+    kind: int
+
+    def __init__(self, name: str, ret: str, params: list[str], access: int, kind: int):
+        self.name = name
+        self.ret = ret
+        self.params = params
+        self.access = access
+        self.kind = kind
+
+
+class DexClass:
+    name: str
+    parent: str
+    interfaces: list[str]
+    methods: list[DexMethod]
+    fields: list[str]          # "name:type", public instance fields
+
+    def __init__(self, name: str, parent: str):
+        self.name = name
+        self.parent = parent
+        self.interfaces = []
+        self.methods = []
+        self.fields = []

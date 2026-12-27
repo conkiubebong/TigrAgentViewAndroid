@@ -1,0 +1,171 @@
+"""Bytes and text in native memory, and a growable byte queue."""
+
+import mem
+
+
+@extern("C", dll="libc.so", name="memcpy")
+def _memcpy(to: int, source: int, size: usize) -> int:
+    pass
+
+
+@extern("C", dll="libc.so", name="memmove")
+def _memmove(to: int, source: int, size: usize) -> int:
+    pass
+
+
+def copy(to: int, source: int, size: int) -> None:
+    if size > 0:
+        _memcpy(to, source, usize(size))
+
+
+def c_string(text: str) -> int:
+    """NUL-terminated UTF-8 in fresh memory; the caller frees it."""
+    raw: list[u8] = text.encode_utf8z()
+    size = len(raw)
+    block = mem.alloc(size)
+    for i in range(size):
+        byte = int(raw[i])
+        mem.write_u8(block + i, byte)
+    return block
+
+
+def block_of(values: list[int]) -> int:
+    block = mem.alloc(len(values) + 1)
+    for i in range(len(values)):
+        value = values[i]
+        mem.write_u8(block + i, value & 255)
+    return block
+
+
+def list_of(address: int, size: int) -> list[int]:
+    out: list[int] = []
+    for i in range(size):
+        out.append(mem.read_u8(address + i))
+    return out
+
+
+def text_at(address: int, size: int) -> str:
+    """UTF-8 text in memory; bad bytes become the replacement character."""
+    raw: list[u8] = []
+    for i in range(size):
+        raw.append(u8(mem.read_u8(address + i)))
+    try:
+        return raw.decode_utf8()
+    except ValueError:
+        out = ""
+        for i in range(size):
+            byte = mem.read_u8(address + i)
+            out += chr(byte) if byte < 128 else chr(65533)
+        return out
+
+
+def c_text_at(address: int, limit: int) -> str:
+    size = 0
+    while size < limit and mem.read_u8(address + size) != 0:
+        size += 1
+    return text_at(address, size)
+
+
+def utf8(text: str) -> list[int]:
+    raw: list[u8] = text.encode_utf8z()
+    out: list[int] = []
+    for i in range(len(raw) - 1):
+        out.append(int(raw[i]))
+    return out
+
+
+def text_of_bytes(values: list[int]) -> str:
+    block = block_of(values)
+    text = text_at(block, len(values))
+    mem.free(block)
+    return text
+
+
+class Buf:
+    """A growable byte queue in native memory: append at the end, take from
+    the front."""
+    data: int
+    capacity: int
+    start: int
+    end: int
+
+    def __init__(self):
+        self.capacity = 256
+        self.data = mem.alloc(256)
+        self.start = 0
+        self.end = 0
+
+    def size(self) -> int:
+        return self.end - self.start
+
+    def at(self) -> int:
+        """Address of the first byte; valid until the next change."""
+        return self.data + self.start
+
+    def reserve(self, more: int) -> None:
+        if self.end + more <= self.capacity:
+            return
+        size = self.size()
+        if size + more <= self.capacity and self.start >= size:
+            _memmove(self.data, self.data + self.start, usize(size))
+        else:
+            wanted = self.capacity * 2
+            while wanted < size + more:
+                wanted *= 2
+            block = mem.alloc(wanted)
+            copy(block, self.data + self.start, size)
+            mem.free(self.data)
+            self.data = block
+            self.capacity = wanted
+        self.start = 0
+        self.end = size
+
+    def put(self, address: int, size: int) -> None:
+        self.reserve(size)
+        copy(self.data + self.end, address, size)
+        self.end += size
+
+    def byte(self, value: int) -> None:
+        self.reserve(1)
+        mem.write_u8(self.data + self.end, value & 255)
+        self.end += 1
+
+    def number(self, value: int, count: int) -> None:
+        """Big-endian."""
+        for i in range(count):
+            self.byte(value >> ((count - 1 - i) * 8))
+
+    def values(self, items: list[int]) -> None:
+        self.reserve(len(items))
+        for value in items:
+            mem.write_u8(self.data + self.end, value & 255)
+            self.end += 1
+
+    def read_number(self, at: int, count: int) -> int:
+        value = 0
+        for i in range(count):
+            value = (value << 8) | mem.read_u8(self.data + self.start + at + i)
+        return value
+
+    def drop(self, count: int) -> None:
+        self.start += count
+        if self.start >= self.end:
+            self.start = 0
+            self.end = 0
+
+    def take(self, count: int) -> list[int]:
+        out = list_of(self.data + self.start, count)
+        self.drop(count)
+        return out
+
+    def clear(self) -> None:
+        self.start = 0
+        self.end = 0
+
+    def free(self) -> None:
+        if self.data != 0:
+            mem.free(self.data)
+            self.data = 0
+            self.capacity = 0
+            self.start = 0
+            self.end = 0

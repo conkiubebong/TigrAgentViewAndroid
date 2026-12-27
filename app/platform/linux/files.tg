@@ -1,0 +1,279 @@
+"""Files, directories, the CPU architecture and random bytes."""
+
+import mem
+from app.platform.linux.fd import close, EINTR, errno
+from app.platform.linux.memory import block_of, c_string, c_text_at, list_of, text_of_bytes
+
+
+@extern("C", dll="libc.so", name="read")
+def _read(fd: i32, buf: int, size: usize) -> isize:
+    pass
+
+
+@extern("C", dll="libc.so", name="write")
+def _write(fd: i32, buf: int, size: usize) -> isize:
+    pass
+
+
+@extern("C", dll="libc.so", name="open")
+def _open(path: int, flags: i32, mode: u32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="fsync")
+def _fsync(fd: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="rename")
+def _rename(source: int, target: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="unlink")
+def _unlink(path: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="rmdir")
+def _rmdir(path: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="mkdir")
+def _mkdir(path: int, mode: u32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="chmod")
+def _chmod(path: int, mode: u32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="opendir")
+def _opendir(path: int) -> int:
+    pass
+
+
+@extern("C", dll="libc.so", name="readdir64")
+def _readdir(directory: int) -> int:
+    pass
+
+
+@extern("C", dll="libc.so", name="closedir")
+def _closedir(directory: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="uname")
+def _uname(out: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="syscall")
+def _syscall5(number: int, a: int, b: int, c: int, d: int, e: int) -> int:
+    pass
+
+
+class Arch:
+    name: str
+
+    def __init__(self):
+        self.name = ""
+
+
+_ARCH = Arch()
+
+
+def arch() -> str:
+    """"aarch64", "x86_64" or "armv7l"."""
+    if _ARCH.name == "":
+        block = mem.alloc(65 * 6)
+        _uname(block)
+        _ARCH.name = c_text_at(block + 65 * 4, 64)
+        mem.free(block)
+    return _ARCH.name
+
+
+def _nofollow() -> int:
+    return 131072 if arch() == "x86_64" else 32768
+
+
+def open_path(path: str, flags: int, mode: int) -> int:
+    name = c_string(path)
+    fd = int(_open(name, i32(flags | 524288), u32(mode)))
+    mem.free(name)
+    return fd
+
+
+def open_read(path: str) -> int:
+    return open_path(path, 0, 0)
+
+
+def open_read_nofollow(path: str) -> int:
+    return open_path(path, _nofollow(), 0)
+
+
+def create_new(path: str, mode: int) -> int:
+    """A file that did not exist: never an existing file or link."""
+    return open_path(path, 1 | 64 | 128 | _nofollow(), mode)
+
+
+def read(fd: int, address: int, size: int) -> int:
+    return int(_read(i32(fd), address, usize(size)))
+
+
+def write_all(fd: int, address: int, size: int) -> bool:
+    done = 0
+    while done < size:
+        n = int(_write(i32(fd), address + done, usize(size - done)))
+        if n <= 0:
+            if n < 0 and errno() == EINTR:
+                continue
+            return False
+        done += n
+    return True
+
+
+def sync(fd: int) -> None:
+    _fsync(i32(fd))
+
+
+def read_file(path: str, limit: int = 1048576) -> list[int]:
+    """The first `limit` bytes; empty when unreadable."""
+    fd = open_read(path)
+    out: list[int] = []
+    if fd < 0:
+        return out
+    block = mem.alloc(65536)
+    while len(out) < limit:
+        n = read(fd, block, min(65536, limit - len(out)))
+        if n <= 0:
+            break
+        for i in range(n):
+            out.append(mem.read_u8(block + i))
+    mem.free(block)
+    close(fd)
+    return out
+
+
+def read_text(path: str, limit: int = 65536) -> str:
+    return text_of_bytes(read_file(path, limit))
+
+
+def write_file(path: str, data: list[int], mode: int) -> bool:
+    fd = open_path(path, 1 | 64 | 512, mode)
+    if fd < 0:
+        return False
+    block = block_of(data)
+    ok = write_all(fd, block, len(data))
+    mem.free(block)
+    close(fd)
+    return ok
+
+
+def _with_path(path: str, which: int, mode: int) -> bool:
+    name = c_string(path)
+    if which == 0:
+        status = int(_unlink(name))
+    elif which == 1:
+        status = int(_rmdir(name))
+    elif which == 2:
+        status = int(_mkdir(name, u32(mode)))
+    else:
+        status = int(_chmod(name, u32(mode)))
+    mem.free(name)
+    return status == 0
+
+
+def unlink(path: str) -> bool:
+    return _with_path(path, 0, 0)
+
+
+def rmdir(path: str) -> bool:
+    return _with_path(path, 1, 0)
+
+
+def mkdir(path: str, mode: int = 505) -> bool:
+    return _with_path(path, 2, mode)
+
+
+def chmod(path: str, mode: int) -> bool:
+    return _with_path(path, 3, mode)
+
+
+def rename(source: str, target: str) -> bool:
+    a = c_string(source)
+    b = c_string(target)
+    status = int(_rename(a, b))
+    mem.free(a)
+    mem.free(b)
+    return status == 0
+
+
+class FileInfo:
+    exists: bool
+    directory: bool
+    link: bool
+    size: int
+    mtime: int
+
+    def __init__(self):
+        self.exists = False
+        self.directory = False
+        self.link = False
+        self.size = 0
+        self.mtime = 0
+
+
+def file_info(path: str) -> FileInfo:
+    """statx without following a final link (its layout is the same everywhere)."""
+    number = 332 if arch() == "x86_64" else (397 if arch().startswith("arm") else 291)
+    name = c_string(path)
+    block = mem.alloc(256)
+    info = FileInfo()
+    if _syscall5(number, -100, name, 256, 2047, block) == 0:
+        kind = mem.read_u16(block + 28) & 61440
+        info.exists = True
+        info.directory = kind == 16384
+        info.link = kind == 40960
+        info.size = mem.read_u64(block + 40)
+        info.mtime = mem.read_u64(block + 112)
+    mem.free(name)
+    mem.free(block)
+    return info
+
+
+def list_dir(path: str) -> tuple[bool, list[str]]:
+    name = c_string(path)
+    directory = _opendir(name)
+    mem.free(name)
+    names: list[str] = []
+    if directory == 0:
+        return (False, names)
+    while True:
+        entry = _readdir(directory)
+        if entry == 0:
+            break
+        item = c_text_at(entry + 19, 256)
+        if item != "." and item != "..":
+            names.append(item)
+    _closedir(directory)
+    return (True, names)
+
+
+def random_bytes(count: int) -> list[int]:
+    block = mem.alloc(count)
+    fd = open_read("/dev/urandom")
+    if fd < 0:
+        raise RuntimeError("no /dev/urandom")
+    got = 0
+    while got < count:
+        n = read(fd, block + got, count - got)
+        if n <= 0:
+            raise RuntimeError("cannot read /dev/urandom")
+        got += n
+    close(fd)
+    out = list_of(block, count)
+    mem.free(block)
+    return out

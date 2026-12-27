@@ -1,0 +1,115 @@
+"""Status bar panels, rotation and starting apps, through the system services."""
+
+from android.jni import Jni
+from app.platform.android.video.cast_log import info, warn
+from app.platform.android.device.display import binder_interface, display_size, sdk
+from app.platform.android.base.platform_jni import JNI, java_string, text_of
+from app.platform.android.base.shell_context import shell_context
+from app.core.video.scr_protocol import *
+
+_STRING = "Ljava/lang/String;"
+
+def show_panel(kind: int) -> None:
+    name = "com/android/internal/statusbar/IStatusBarService"
+    bar = binder_interface(name, "statusbar")
+    if kind == COLLAPSE_PANELS:
+        JNI.call_void(bar, name, "collapsePanels", "()V", [])
+    elif kind == EXPAND_NOTIFICATIONS:
+        try:
+            JNI.call_void(bar, name, "expandNotificationsPanel", "()V", [])
+        except RuntimeError:
+            JNI.call_void(bar, name, "expandNotificationsPanel", "(I)V", [0])
+    else:
+        try:
+            JNI.call_void(bar, name, "expandSettingsPanel", "(Ljava/lang/String;)V", [0])
+        except RuntimeError:
+            JNI.call_void(bar, name, "expandSettingsPanel", "()V", [])
+
+def rotate_screen() -> None:
+    name = "android/view/IWindowManager"
+    windows = binder_interface(name, "window")
+    try:
+        frozen = JNI.call_bool(windows, name, "isDisplayRotationFrozen", "(I)Z", [0])
+    except RuntimeError:
+        frozen = JNI.call_bool(windows, name, "isRotationFrozen", "()Z", [])
+    turned = (display_size().rotation & 1) ^ 1
+    try:
+        JNI.call_void(windows, name, "freezeDisplayRotation", "(IILjava/lang/String;)V",
+                      [0, turned, java_string(JNI, "scrcpy#freezeRotation")])
+    except RuntimeError:
+        try:
+            JNI.call_void(windows, name, "freezeDisplayRotation", "(II)V", [0, turned])
+        except RuntimeError:
+            JNI.call_void(windows, name, "freezeRotation", "(I)V", [turned])
+    if frozen:
+        return
+    try:
+        JNI.call_void(windows, name, "thawDisplayRotation", "(ILjava/lang/String;)V",
+                      [0, java_string(JNI, "scrcpy#freezeRotation")])
+    except RuntimeError:
+        try:
+            JNI.call_void(windows, name, "thawDisplayRotation", "(I)V", [0])
+        except RuntimeError:
+            JNI.call_void(windows, name, "thawRotation", "()V", [])
+
+def start_app(name: str) -> None:
+    """`+` forces a stop first, then `?` searches by the start of the label."""
+    stop = name.startswith("+")
+    if stop:
+        name = name[1:]
+    context = shell_context()
+    manager = JNI.call(context, "android/content/Context", "getPackageManager", "()Landroid/content/pm/PackageManager;", [])
+    if name.startswith("?"):
+        name = _package_by_label(manager, name[1:])
+        if name == "":
+            return
+    intent = JNI.call(manager, "android/content/pm/PackageManager", "getLaunchIntentForPackage",
+                      "(Ljava/lang/String;)Landroid/content/Intent;", [java_string(JNI, name)])
+    if intent == 0:
+        warn("no launchable activity in " + name)
+        return
+    JNI.call(intent, "android/content/Intent", "addFlags", "(I)Landroid/content/Intent;", [268435456])
+    options = 0
+    if sdk() >= 26:
+        made = JNI.call_static("android/app/ActivityOptions", "makeBasic", "()Landroid/app/ActivityOptions;", [])
+        JNI.call(made, "android/app/ActivityOptions", "setLaunchDisplayId", "(I)Landroid/app/ActivityOptions;", [0])
+        options = JNI.call(made, "android/app/ActivityOptions", "toBundle", "()Landroid/os/Bundle;", [])
+    activity = binder_interface("android/app/IActivityManager", "activity")
+    if stop:
+        JNI.call_void(activity, "android/app/IActivityManager", "forceStopPackage", "(Ljava/lang/String;I)V",
+                      [java_string(JNI, name), -2])
+    start_activity(activity, intent, options)
+    info("Started app " + name)
+
+
+def start_activity(activity: int, intent: int, options: int) -> None:
+    """startActivityAsUser as the shell, for the current user."""
+    JNI.call_int(activity, "android/app/IActivityManager", "startActivityAsUser",
+                 "(Landroid/app/IApplicationThread;Ljava/lang/String;Landroid/content/Intent;Ljava/lang/String;Landroid/os/IBinder;Ljava/lang/String;IILandroid/app/ProfilerInfo;Landroid/os/Bundle;I)I",
+                 [0, java_string(JNI, "com.android.shell"), intent, 0, 0, 0, 0, 0, 0, options, -2])
+
+
+def _package_by_label(manager: int, wanted: str) -> str:
+    """The one launchable package whose label starts with `wanted`."""
+    listed = JNI.call(manager, "android/content/pm/PackageManager", "getInstalledApplications", "(I)Ljava/util/List;", [128])
+    found: list[str] = []
+    prefix = wanted.lower()
+    for i in range(JNI.call_int(listed, "java/util/List", "size", "()I", [])):
+        JNI.push_frame()
+        try:
+            app = JNI.call(listed, "java/util/List", "get", "(I)Ljava/lang/Object;", [i])
+            label = JNI.call(manager, "android/content/pm/PackageManager", "getApplicationLabel",
+                             "(Landroid/content/pm/ApplicationInfo;)Ljava/lang/CharSequence;", [app])
+            title = text_of(JNI, JNI.call(label, "java/lang/Object", "toString", "()Ljava/lang/String;", []))
+            if title.lower().startswith(prefix):
+                package = text_of(JNI, JNI.object_field(app, "android/content/pm/ApplicationInfo", "packageName", _STRING))
+                if JNI.call(manager, "android/content/pm/PackageManager", "getLaunchIntentForPackage",
+                            "(Ljava/lang/String;)Landroid/content/Intent;", [java_string(JNI, package)]) != 0:
+                    found.append(package)
+        finally:
+            JNI.pop_frame()
+    if len(found) != 1:
+        warn("app name '" + wanted + "' matches " + str(len(found)) + " apps")
+        return ""
+    name = found[0]
+    return name

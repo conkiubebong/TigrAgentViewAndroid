@@ -1,0 +1,175 @@
+"""The sorted string, type, prototype, field and method tables."""
+
+def _sorted_unique(values: list[str]) -> list[str]:
+    seen: dict[str, int] = {}
+    result: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen[value] = 1
+            result.append(value)
+    result.sort()
+    return result
+
+
+def _index(values: list[str]) -> dict[str, int]:
+    found: dict[str, int] = {}
+    i = 0
+    for value in values:
+        found[value] = i
+        i += 1
+    return found
+
+
+def shorty(ret: str, params: list[str]) -> str:
+    text = ""
+    for desc in [ret] + params:
+        if desc[0] == "[" or desc[0] == "L":
+            text += "L"
+        else:
+            text += desc
+    return text
+
+
+def param_words(params: list[str]) -> int:
+    total = 0
+    for desc in params:
+        total += 2 if desc == "J" or desc == "D" else 1
+    return total
+
+
+def _pad(value: int) -> str:
+    text = str(value)
+    while len(text) < 6:
+        text = "0" + text
+    return text
+
+
+class Pool:
+    """Every id a DEX file needs, sorted the way the format demands."""
+    strings: list[str]
+    types: list[str]
+    protos: list[str]          # sort keys
+    proto_ret: dict[str, str]
+    proto_params: dict[str, list[str]]
+    fields: list[str]          # sort keys
+    field_item: dict[str, list[str]]
+    methods: list[str]         # sort keys
+    method_item: dict[str, list[str]]
+    method_proto: dict[str, str]
+    string_id: dict[str, int]
+    type_id: dict[str, int]
+    proto_id: dict[str, int]
+    field_id: dict[str, int]
+    method_id: dict[str, int]
+    raw_strings: list[str]
+    raw_types: list[str]
+    raw_protos: list[str]
+    raw_fields: list[str]
+    raw_methods: list[str]
+
+    def __init__(self):
+        self.strings = []
+        self.types = []
+        self.protos = []
+        self.proto_ret = {}
+        self.proto_params = {}
+        self.fields = []
+        self.field_item = {}
+        self.methods = []
+        self.method_item = {}
+        self.method_proto = {}
+        self.string_id = {}
+        self.type_id = {}
+        self.proto_id = {}
+        self.field_id = {}
+        self.method_id = {}
+        self.raw_strings = []
+        self.raw_types = []
+        self.raw_protos = []
+        self.raw_fields = []
+        self.raw_methods = []
+
+    def string(self, text: str) -> None:
+        self.raw_strings.append(text)
+
+    def type(self, desc: str) -> None:
+        self.raw_types.append(desc)
+        self.string(desc)
+
+    def proto(self, ret: str, params: list[str]) -> str:
+        key = ret + "(" + ",".join(params) + ")"
+        self.type(ret)
+        for desc in params:
+            self.type(desc)
+        self.string(shorty(ret, params))
+        self.proto_ret[key] = ret
+        copy: list[str] = []
+        for desc in params:
+            copy.append(desc)
+        self.proto_params[key] = copy
+        self.raw_protos.append(key)
+        return key
+
+    def field(self, owner: str, name: str, desc: str) -> None:
+        self.type(owner)
+        self.type(desc)
+        self.string(name)
+        key = owner + " " + name
+        self.field_item[key] = [owner, name, desc]
+        self.raw_fields.append(key)
+
+    def method(self, owner: str, name: str, ret: str, params: list[str]) -> None:
+        self.type(owner)
+        self.string(name)
+        key = owner + " " + name + " " + ret + "(" + ",".join(params) + ")"
+        self.method_item[key] = [owner, name]
+        self.method_proto[key] = self.proto(ret, params)
+        self.raw_methods.append(key)
+
+    def method_of(self, owner: str, name: str, ret: str, params: list[str]) -> int:
+        return self.method_id[owner + " " + name + " " + ret + "(" + ",".join(params) + ")"]
+
+    def seal(self) -> None:
+        self.strings = _sorted_unique(self.raw_strings)
+        self.string_id = _index(self.strings)
+        self.types = _sorted_unique(self.raw_types)
+        self.type_id = _index(self.types)
+        # protos: by return type id, then by parameter type ids
+        order: dict[str, str] = {}
+        keys: list[str] = []
+        for key in _sorted_unique(self.raw_protos):
+            rank = _pad(self.type_id[self.proto_ret[key]])
+            for desc in self.proto_params[key]:
+                rank += " " + _pad(self.type_id[desc])
+            order[rank] = key
+            keys.append(rank)
+        keys.sort()
+        self.protos = []
+        for rank in keys:
+            self.protos.append(order[rank])
+        self.proto_id = _index(self.protos)
+        # fields and methods: by owner type, then name, then proto
+        order = {}
+        keys = []
+        for key in _sorted_unique(self.raw_fields):
+            item = self.field_item[key]
+            rank = _pad(self.type_id[item[0]]) + _pad(self.string_id[item[1]])
+            order[rank] = key
+            keys.append(rank)
+        keys.sort()
+        self.fields = []
+        for rank in keys:
+            self.fields.append(order[rank])
+        self.field_id = _index(self.fields)
+        order = {}
+        keys = []
+        for key in _sorted_unique(self.raw_methods):
+            item = self.method_item[key]
+            rank = _pad(self.type_id[item[0]]) + _pad(self.string_id[item[1]]) + _pad(self.proto_id[self.method_proto[key]])
+            order[rank] = key
+            keys.append(rank)
+        keys.sort()
+        self.methods = []
+        for rank in keys:
+            self.methods.append(order[rank])
+        self.method_id = _index(self.methods)

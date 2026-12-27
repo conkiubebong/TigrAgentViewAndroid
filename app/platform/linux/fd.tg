@@ -1,0 +1,44 @@
+"""Descriptors: errno, closing and blocking modes."""
+
+import mem
+
+
+@extern("C", dll="libc.so")
+def __errno() -> int:
+    pass
+
+
+@extern("C", dll="libc.so", name="close")
+def _close(fd: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="fcntl")
+def _fcntl(fd: i32, command: i32, argument: int) -> i32:
+    pass
+
+
+EAGAIN = 11
+EINTR = 4
+EINPROGRESS = 115
+
+
+def errno() -> int:
+    return mem.read_u32(__errno())
+
+
+# ── sockets ─────────────────────────────────────────────────────────────
+
+
+def close(fd: int) -> None:
+    if fd >= 0:
+        _close(i32(fd))
+
+
+def set_nonblocking(fd: int) -> None:
+    flags = int(_fcntl(i32(fd), i32(3), 0))
+    _fcntl(i32(fd), i32(4), flags | 2048)
+
+
+def close_on_exec(fd: int) -> None:
+    _fcntl(i32(fd), i32(2), 1)
