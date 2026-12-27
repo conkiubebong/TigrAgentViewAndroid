@@ -70,6 +70,11 @@ def _uname(out: int) -> i32:
     pass
 
 
+@extern("C", dll="libc.so", name="lstat")
+def _lstat(path: int, out: int) -> i32:
+    pass
+
+
 @extern("C", dll="libc.so", name="syscall")
 def _syscall5(number: int, a: int, b: int, c: int, d: int, e: int) -> int:
     pass
@@ -226,19 +231,31 @@ class FileInfo:
         self.mtime = 0
 
 
+def _fill(info: FileInfo, mode: int, size: int, mtime: int) -> None:
+    kind = mode & 61440
+    info.exists = True
+    info.directory = kind == 16384
+    info.link = kind == 40960
+    info.size = size
+    info.mtime = mtime
+
+
 def file_info(path: str) -> FileInfo:
-    """statx without following a final link (its layout is the same everywhere)."""
+    """statx without following a final link (its layout is the same
+    everywhere); lstat where the kernel has no statx (before Linux 4.11)."""
     number = 332 if arch() == "x86_64" else (397 if arch().startswith("arm") else 291)
     name = c_string(path)
     block = mem.alloc(256)
     info = FileInfo()
     if _syscall5(number, -100, name, 256, 2047, block) == 0:
-        kind = mem.read_u16(block + 28) & 61440
-        info.exists = True
-        info.directory = kind == 16384
-        info.link = kind == 40960
-        info.size = mem.read_u64(block + 40)
-        info.mtime = mem.read_u64(block + 112)
+        _fill(info, mem.read_u16(block + 28), mem.read_u64(block + 40), mem.read_u64(block + 112))
+    elif int(_lstat(name, block)) == 0:
+        # struct stat differs by architecture: x86_64 keeps st_mode after
+        # st_nlink, 32-bit ARM has an earlier st_mtime.
+        mode_at = 24 if arch() == "x86_64" else 16
+        time_at = 80 if arch().startswith("arm") else 88
+        time = mem.read_u32(block + time_at) if arch().startswith("arm") else mem.read_u64(block + time_at)
+        _fill(info, mem.read_u16(block + mode_at), mem.read_u64(block + 48), time)
     mem.free(name)
     mem.free(block)
     return info
