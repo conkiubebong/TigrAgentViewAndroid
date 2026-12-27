@@ -1,0 +1,63 @@
+"""The path of a human-looking swipe (30 % / 40 % / 30 %)."""
+
+import time
+
+
+class Random:
+    """xorshift64*; DaoMai's `random` does not build for Android."""
+    state: int
+
+    def __init__(self):
+        self.state = (int(time.time() * 1000000.0) & 4611686018427387903) | 1
+
+    def next(self) -> float:
+        """Uniform in [0, 1)."""
+        x = self.state
+        x ^= (x & 562949953421311) << 13      # 49 bits: stays below 2^62
+        x ^= x >> 7
+        x ^= (x & 35184372088831) << 17       # 45 bits
+        self.state = x
+        return float(x & 1048575) / 1048576.0
+
+
+RANDOM = Random()
+
+
+def jitter(radius: float) -> float:
+    """A uniform offset in [-radius, radius]."""
+    return (RANDOM.next() - 0.5) * 2.0 * radius
+
+
+def _gaussian() -> float:
+    """Mean 0, deviation 1, near enough: a sum of uniforms (no libm needed)."""
+    total = 0.0
+    for i in range(6):
+        total += RANDOM.next()
+    return (total - 3.0) * 1.4142135623730951
+
+
+def swipe_path(x1: float, y1: float, x2: float, y2: float, steps: int) -> list[tuple[float, float]]:
+    """steps + 1 points from the start to the end, bowed to one side and shaky."""
+    points: list[tuple[float, float]] = []
+    first = int(float(steps) * 0.3)
+    second = int(float(steps) * 0.7)
+    side = 1.0 if RANDOM.next() < 0.5 else -1.0
+    widest = 35.0 + RANDOM.next() * 10.0
+    for i in range(steps + 1):
+        t = float(i) / float(steps)
+        x = x1 + (x2 - x1) * t
+        y = y1 + (y2 - y1) * t
+        offset = 0.0
+        if i < first:
+            offset = side * (RANDOM.next() * 0.3 * widest)
+        elif i < second:
+            part = float(i - first) / float(second - first)
+            offset = 4.0 * part * (1.0 - part) * 0.25 * widest * side
+            offset += (RANDOM.next() - 0.5) * 6.0
+        elif steps > second:
+            part = float(i - second) / float(steps - second)
+            offset = side * (1.0 - part) * 0.3 * widest
+        x += offset + _gaussian() * 2.5
+        y += _gaussian() * 2.5
+        points.append((x, y))
+    return points

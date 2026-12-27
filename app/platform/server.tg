@@ -1,0 +1,70 @@
+"""The `daomai` daemon: one client, one request line, one reply line."""
+
+from commands import Commands
+from unix_socket import LineReader, accept_client, close, listen_abstract, peer_uid, write_all, write_line
+
+_MAX_LINE = 16777216
+_IDLE_MS = 15000
+
+
+@extern("C", dll="libc.so")
+def getuid() -> u32:
+    pass
+
+
+def serve(name: str) -> None:
+    server = listen_abstract(name)
+    print("daomai-server ready " + name)
+    own = int(getuid())
+    commands = Commands()
+    while True:
+        client = accept_client(server)
+        if client < 0:
+            continue
+        uid = peer_uid(client)
+        if uid == 0 or uid == 2000 or uid == own:
+            quit = _talk(commands, client)
+            commands.idle()
+            if quit:
+                close(client)
+                break
+        close(client)
+    close(server)
+
+
+def _send(commands: Commands, client: int, answer: str) -> bool:
+    if len(answer) > 0 or commands.large.data == 0:
+        return write_line(client, answer)
+    sent = write_all(client, commands.large.data, commands.large.size)
+    commands.large.free()
+    return sent and write_line(client, "")
+
+
+def _talk(commands: Commands, client: int) -> bool:
+    """Serve one client; True when it asked the daemon to quit."""
+    reader = LineReader(client, _MAX_LINE)
+    try:
+        return _serve_lines(commands, client, reader)
+    finally:
+        reader.close()
+
+
+def _serve_lines(commands: Commands, client: int, reader: LineReader) -> bool:
+    while True:
+        if reader.idle_for(_IDLE_MS):
+            commands.idle()
+        more, line = reader.read_line()
+        if not more:
+            return False
+        if len(line.strip()) == 0:
+            continue
+        if line.strip() == "quit":
+            write_line(client, "ok")
+            return True
+        answer = ""
+        try:
+            answer = commands.reply(line.strip())
+        except Exception as error:
+            answer = "err " + str(error)
+        if not _send(commands, client, answer):
+            return False

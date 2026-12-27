@@ -1,0 +1,53 @@
+"""Entry of libapp.so: binds the native methods of the generated classes."""
+
+import mem
+from android.cmem import c_text
+from android.jni import Jni
+from android.log import log_error
+from platform_jni import JNI, register, strings
+from server import serve
+
+_JNI_VERSION_1_6 = 65542
+
+
+@extern("C", indirect=True)
+def _get_env(f: int, vm: int, out: list[int], version: int) -> i32:
+    pass
+
+
+def _run(words: list[str]) -> None:
+    JNI.call_static_void("android/os/Looper", "prepareMainLooper", "()V", [])
+    if len(words) >= 1 and words[0] == "-server":
+        serve(words[1] if len(words) > 1 else "daomai")
+    else:
+        print("usage: -server [name]")
+
+
+@callback("C")
+def _main(env: int, cls: int, args: int) -> None:
+    JNI.env = env
+    try:
+        _run(strings(JNI, args))
+    except Exception as error:
+        log_error("main: " + str(error))
+        print("MainException: " + str(error))
+
+
+def _load(vm: int) -> i32:
+    out: list[int] = [0]
+    get_env = mem.read_u64(mem.read_u64(vm) + 6 * 8)
+    if int(_get_env(get_env, vm, out, _JNI_VERSION_1_6)) != 0:
+        return i32(-1)
+    JNI.env = out[0]
+    main = callback_address(_main)
+    register(JNI, "com/daomai/agent/Main", ["main"], ["([Ljava/lang/String;)V"], [main])
+    return i32(_JNI_VERSION_1_6)
+
+
+@callback("C")
+def JNI_OnLoad(vm: int, reserved: int) -> i32:
+    try:
+        return _load(vm)
+    except Exception as error:
+        log_error("load: " + str(error))
+        return i32(-1)

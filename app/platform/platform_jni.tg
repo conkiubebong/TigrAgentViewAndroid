@@ -1,0 +1,94 @@
+"""The process-wide JNI handle and the few JNI calls android.jni does not cover."""
+
+import mem
+from android.cmem import c_text
+from android.jni import Jni
+
+
+@extern("C", indirect=True)
+def _call2(f: int, env: int, a: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _call3(f: int, env: int, a: int, b: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _register(f: int, env: int, cls: int, methods: int, count: int) -> i32:
+    pass
+
+
+JNI = Jni()
+
+
+class Blob:
+    """Bytes in C memory; call `free`."""
+    data: int
+    size: int
+
+    def __init__(self, data: int, size: int):
+        self.data = data
+        self.size = size
+
+    def free(self) -> None:
+        if self.data != 0:
+            mem.free(self.data)
+            self.data = 0
+            self.size = 0
+
+
+@extern("C", indirect=True)
+def _byte_region(f: int, env: int, array: int, start: int, count: int, out: int) -> int:
+    pass
+
+
+def bytes_of(jni: Jni, array: int) -> Blob:
+    """A copy of a Java byte[]."""
+    size = jni.array_length(array)
+    data = mem.alloc(size if size > 0 else 1)
+    _byte_region(jni.fn(200), jni.env, array, 0, size, data)
+    jni.check("GetByteArrayRegion")
+    return Blob(data, size)
+
+
+def text_of(jni: Jni, value: int) -> str:
+    """A Java String as str; "" for null."""
+    if value == 0:
+        return ""
+    chars = _call3(jni.fn(169), jni.env, value, 0)       # GetStringUTFChars
+    if chars == 0:
+        return ""
+    size = int(_call2(jni.fn(168), jni.env, value)) & 0xFFFFFFFF     # GetStringUTFLength
+    raw: list[u8] = []
+    for i in range(size):
+        raw.append(u8(mem.read_u8(chars + i)))
+    _call3(jni.fn(170), jni.env, value, chars)          # ReleaseStringUTFChars
+    return raw.decode_utf8()
+
+
+def strings(jni: Jni, array: int) -> list[str]:
+    """A Java String[] as a list."""
+    result: list[str] = []
+    if array == 0:
+        return result
+    count = int(_call2(jni.fn(171), jni.env, array)) & 0xFFFFFFFF    # GetArrayLength
+    for i in range(count):
+        item = _call3(jni.fn(173), jni.env, array, i)                # GetObjectArrayElement
+        result.append(text_of(jni, item))
+        jni.drop_local(item)
+    return result
+
+
+def register(jni: Jni, class_name: str, names: list[str], signatures: list[str], functions: list[int]) -> None:
+    """RegisterNatives. The name and signature strings stay allocated: ART keeps them."""
+    table = mem.alloc(len(names) * 24)
+    for i in range(len(names)):
+        name = names[i]
+        signature = signatures[i]
+        function = functions[i]
+        mem.write_u64(table + i * 24, c_text(name))
+        mem.write_u64(table + i * 24 + 8, c_text(signature))
+        mem.write_u64(table + i * 24 + 16, function)
+    cls = jni.cls(class_name)
+    if int(_register(jni.fn(215), jni.env, cls, table, len(names))) != 0:
+        raise RuntimeError("RegisterNatives " + class_name)

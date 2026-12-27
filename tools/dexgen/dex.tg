@@ -1,0 +1,609 @@
+"""A small DEX writer: classes whose methods are native, plus the few method
+bodies Android needs in bytecode (a constructor that calls super, and a static
+initializer that loads the library). Everything else lives in the .so."""
+
+NATIVE = 0             # no code; bound with RegisterNatives
+SUPER_INIT = 1         # <init>(args) that calls super.<init>(args)
+LOAD_INSTALLED = 2     # <clinit>: System.loadLibrary("app")
+LOAD_CLASSPATH = 3     # <clinit>: System.load(CLASSPATH + "!/lib/<abi>/libapp.so")
+
+PUBLIC = 1
+STATIC = 8
+NATIVE_FLAG = 256
+CONSTRUCTOR = 65536
+
+_NONE = 4294967295
+
+
+class DexMethod:
+    name: str
+    ret: str
+    params: list[str]
+    access: int
+    kind: int
+
+    def __init__(self, name: str, ret: str, params: list[str], access: int, kind: int):
+        self.name = name
+        self.ret = ret
+        self.params = params
+        self.access = access
+        self.kind = kind
+
+
+class DexClass:
+    name: str
+    parent: str
+    interfaces: list[str]
+    methods: list[DexMethod]
+    fields: list[str]          # "name:type", public instance fields
+
+    def __init__(self, name: str, parent: str):
+        self.name = name
+        self.parent = parent
+        self.interfaces = []
+        self.methods = []
+        self.fields = []
+
+
+class Out:
+    data: list[int]
+
+    def __init__(self):
+        self.data = []
+
+    def size(self) -> int:
+        return len(self.data)
+
+    def u8(self, value: int) -> None:
+        self.data.append(value & 255)
+
+    def u16(self, value: int) -> None:
+        self.u8(value)
+        self.u8(value >> 8)
+
+    def u32(self, value: int) -> None:
+        self.u16(value)
+        self.u16(value >> 16)
+
+    def uleb(self, value: int) -> None:
+        while value >= 128:
+            self.u8((value & 127) | 128)
+            value >>= 7
+        self.u8(value)
+
+    def align4(self) -> None:
+        while len(self.data) % 4 != 0:
+            self.data.append(0)
+
+    def add(self, other: Out) -> None:
+        for byte in other.data:
+            self.data.append(byte)
+
+    def set32(self, at: int, value: int) -> None:
+        for i in range(4):
+            self.data[at + i] = (value >> (8 * i)) & 255
+
+
+def _rotl(value: int, by: int) -> int:
+    return ((value << by) | (value >> (32 - by))) & 4294967295
+
+
+def sha1(data: list[int], start: int) -> list[int]:
+    message: list[int] = []
+    for i in range(start, len(data)):
+        message.append(data[i])
+    bits = len(message) * 8
+    message.append(128)
+    while len(message) % 64 != 56:
+        message.append(0)
+    for i in range(8):
+        message.append((bits >> (56 - 8 * i)) & 255)
+    state: list[int] = [1732584193, 4023233417, 2562383102, 271733878, 3285377520]
+    block = 0
+    while block < len(message):
+        w: list[int] = []
+        for i in range(16):
+            at = block + i * 4
+            w.append((message[at] << 24) | (message[at + 1] << 16) | (message[at + 2] << 8) | message[at + 3])
+        for i in range(16, 80):
+            w.append(_rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1))
+        a = state[0]
+        b = state[1]
+        c = state[2]
+        d = state[3]
+        e = state[4]
+        for i in range(80):
+            f = 0
+            k = 0
+            if i < 20:
+                f = (b & c) | ((b ^ 4294967295) & d)
+                k = 1518500249
+            elif i < 40:
+                f = b ^ c ^ d
+                k = 1859775393
+            elif i < 60:
+                f = (b & c) | (b & d) | (c & d)
+                k = 2400959708
+            else:
+                f = b ^ c ^ d
+                k = 3395469782
+            next_a = (_rotl(a, 5) + f + e + k + w[i]) & 4294967295
+            e = d
+            d = c
+            c = _rotl(b, 30)
+            b = a
+            a = next_a
+        state[0] = (state[0] + a) & 4294967295
+        state[1] = (state[1] + b) & 4294967295
+        state[2] = (state[2] + c) & 4294967295
+        state[3] = (state[3] + d) & 4294967295
+        state[4] = (state[4] + e) & 4294967295
+        block += 64
+    digest: list[int] = []
+    for word in state:
+        for i in range(4):
+            digest.append((word >> (24 - 8 * i)) & 255)
+    return digest
+
+
+def adler32(data: list[int], start: int) -> int:
+    a = 1
+    b = 0
+    for i in range(start, len(data)):
+        a = (a + data[i]) % 65521
+        b = (b + a) % 65521
+    return (b << 16) | a
+
+
+def _sorted_unique(values: list[str]) -> list[str]:
+    seen: dict[str, int] = {}
+    result: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen[value] = 1
+            result.append(value)
+    result.sort()
+    return result
+
+
+def _index(values: list[str]) -> dict[str, int]:
+    found: dict[str, int] = {}
+    i = 0
+    for value in values:
+        found[value] = i
+        i += 1
+    return found
+
+
+def _shorty(ret: str, params: list[str]) -> str:
+    text = ""
+    for desc in [ret] + params:
+        if desc[0] == "[" or desc[0] == "L":
+            text += "L"
+        else:
+            text += desc
+    return text
+
+
+def _words(params: list[str]) -> int:
+    total = 0
+    for desc in params:
+        total += 2 if desc == "J" or desc == "D" else 1
+    return total
+
+
+def _pad(value: int) -> str:
+    text = str(value)
+    while len(text) < 6:
+        text = "0" + text
+    return text
+
+
+class Pool:
+    """Every id a DEX file needs, sorted the way the format demands."""
+    strings: list[str]
+    types: list[str]
+    protos: list[str]          # sort keys
+    proto_ret: dict[str, str]
+    proto_params: dict[str, list[str]]
+    fields: list[str]          # sort keys
+    field_item: dict[str, list[str]]
+    methods: list[str]         # sort keys
+    method_item: dict[str, list[str]]
+    method_proto: dict[str, str]
+    string_id: dict[str, int]
+    type_id: dict[str, int]
+    proto_id: dict[str, int]
+    field_id: dict[str, int]
+    method_id: dict[str, int]
+    raw_strings: list[str]
+    raw_types: list[str]
+    raw_protos: list[str]
+    raw_fields: list[str]
+    raw_methods: list[str]
+
+    def __init__(self):
+        self.strings = []
+        self.types = []
+        self.protos = []
+        self.proto_ret = {}
+        self.proto_params = {}
+        self.fields = []
+        self.field_item = {}
+        self.methods = []
+        self.method_item = {}
+        self.method_proto = {}
+        self.string_id = {}
+        self.type_id = {}
+        self.proto_id = {}
+        self.field_id = {}
+        self.method_id = {}
+        self.raw_strings = []
+        self.raw_types = []
+        self.raw_protos = []
+        self.raw_fields = []
+        self.raw_methods = []
+
+    def string(self, text: str) -> None:
+        self.raw_strings.append(text)
+
+    def type(self, desc: str) -> None:
+        self.raw_types.append(desc)
+        self.string(desc)
+
+    def proto(self, ret: str, params: list[str]) -> str:
+        key = ret + "(" + ",".join(params) + ")"
+        self.type(ret)
+        for desc in params:
+            self.type(desc)
+        self.string(_shorty(ret, params))
+        self.proto_ret[key] = ret
+        copy: list[str] = []
+        for desc in params:
+            copy.append(desc)
+        self.proto_params[key] = copy
+        self.raw_protos.append(key)
+        return key
+
+    def field(self, owner: str, name: str, desc: str) -> None:
+        self.type(owner)
+        self.type(desc)
+        self.string(name)
+        key = owner + " " + name
+        self.field_item[key] = [owner, name, desc]
+        self.raw_fields.append(key)
+
+    def method(self, owner: str, name: str, ret: str, params: list[str]) -> None:
+        self.type(owner)
+        self.string(name)
+        key = owner + " " + name + " " + ret + "(" + ",".join(params) + ")"
+        self.method_item[key] = [owner, name]
+        self.method_proto[key] = self.proto(ret, params)
+        self.raw_methods.append(key)
+
+    def method_of(self, owner: str, name: str, ret: str, params: list[str]) -> int:
+        return self.method_id[owner + " " + name + " " + ret + "(" + ",".join(params) + ")"]
+
+    def seal(self) -> None:
+        self.strings = _sorted_unique(self.raw_strings)
+        self.string_id = _index(self.strings)
+        self.types = _sorted_unique(self.raw_types)
+        self.type_id = _index(self.types)
+        # protos: by return type id, then by parameter type ids
+        order: dict[str, str] = {}
+        keys: list[str] = []
+        for key in _sorted_unique(self.raw_protos):
+            rank = _pad(self.type_id[self.proto_ret[key]])
+            for desc in self.proto_params[key]:
+                rank += " " + _pad(self.type_id[desc])
+            order[rank] = key
+            keys.append(rank)
+        keys.sort()
+        self.protos = []
+        for rank in keys:
+            self.protos.append(order[rank])
+        self.proto_id = _index(self.protos)
+        # fields and methods: by owner type, then name, then proto
+        order = {}
+        keys = []
+        for key in _sorted_unique(self.raw_fields):
+            item = self.field_item[key]
+            rank = _pad(self.type_id[item[0]]) + _pad(self.string_id[item[1]])
+            order[rank] = key
+            keys.append(rank)
+        keys.sort()
+        self.fields = []
+        for rank in keys:
+            self.fields.append(order[rank])
+        self.field_id = _index(self.fields)
+        order = {}
+        keys = []
+        for key in _sorted_unique(self.raw_methods):
+            item = self.method_item[key]
+            rank = _pad(self.type_id[item[0]]) + _pad(self.string_id[item[1]]) + _pad(self.proto_id[self.method_proto[key]])
+            order[rank] = key
+            keys.append(rank)
+        keys.sort()
+        self.methods = []
+        for rank in keys:
+            self.methods.append(order[rank])
+        self.method_id = _index(self.methods)
+
+
+def _declare(pool: Pool, classes: list[DexClass]) -> None:
+    no_params: list[str] = []
+    for cls in classes:
+        pool.type(cls.name)
+        pool.type(cls.parent)
+        for desc in cls.interfaces:
+            pool.type(desc)
+        for field in cls.fields:
+            parts = field.split(":")
+            pool.field(cls.name, parts[0], parts[1])
+        for m in cls.methods:
+            pool.method(cls.name, m.name, m.ret, m.params)
+            if m.kind == SUPER_INIT:
+                pool.method(cls.parent, "<init>", "V", m.params)
+            elif m.kind == LOAD_INSTALLED:
+                pool.string("app")
+                pool.method("Ljava/lang/System;", "loadLibrary", "V", ["Ljava/lang/String;"])
+            elif m.kind == LOAD_CLASSPATH:
+                pool.string("CLASSPATH")
+                pool.string("!/lib/arm64-v8a/libapp.so")
+                pool.string("!/lib/armeabi-v7a/libapp.so")
+                pool.method("Ljava/lang/System;", "getenv", "Ljava/lang/String;", ["Ljava/lang/String;"])
+                pool.method("Landroid/os/Process;", "is64Bit", "Z", no_params)
+                pool.method("Ljava/lang/String;", "concat", "Ljava/lang/String;", ["Ljava/lang/String;"])
+                pool.method("Ljava/lang/System;", "load", "V", ["Ljava/lang/String;"])
+
+
+def _code(pool: Pool, cls: DexClass, m: DexMethod) -> Out:
+    registers = 0
+    ins = 0
+    outs = 0
+    units: list[int] = []
+    if m.kind == SUPER_INIT:
+        ins = 1 + _words(m.params)
+        registers = ins
+        outs = ins
+        if ins > 5:
+            raise ValueError("more than five argument words: " + cls.name)
+        regs = 0
+        for i in range(4):
+            if i < ins:
+                regs |= i << (4 * i)
+        fifth = 4 if ins == 5 else 0
+        units = [112 | (((ins << 4) | fifth) << 8), pool.method_of(cls.parent, "<init>", "V", m.params), regs, 14]
+    elif m.kind == LOAD_INSTALLED:
+        registers = 1
+        outs = 1
+        load = pool.method_of("Ljava/lang/System;", "loadLibrary", "V", ["Ljava/lang/String;"])
+        units = [26, pool.string_id["app"], 4209, load, 0, 14]
+    else:
+        registers = 3
+        outs = 2
+        text: list[str] = ["Ljava/lang/String;"]
+        none: list[str] = []
+        getenv = pool.method_of("Ljava/lang/System;", "getenv", "Ljava/lang/String;", text)
+        is64 = pool.method_of("Landroid/os/Process;", "is64Bit", "Z", none)
+        concat = pool.method_of("Ljava/lang/String;", "concat", "Ljava/lang/String;", text)
+        load = pool.method_of("Ljava/lang/System;", "load", "V", text)
+        units = [26, pool.string_id["CLASSPATH"],               # const-string v0
+                 4209, getenv, 0,                               # invoke-static {v0}
+                 12,                                            # move-result-object v0
+                 113, is64, 0,                                  # invoke-static {}
+                 266,                                           # move-result v1
+                 538, pool.string_id["!/lib/arm64-v8a/libapp.so"],     # const-string v2
+                 313, 4,                                        # if-nez v1, +4
+                 538, pool.string_id["!/lib/armeabi-v7a/libapp.so"],
+                 8302, concat, 32,                              # invoke-virtual {v0, v2}
+                 12,                                            # move-result-object v0
+                 4209, load, 0,                                 # invoke-static {v0}
+                 14]                                            # return-void
+    out = Out()
+    out.u16(registers)
+    out.u16(ins)
+    out.u16(outs)
+    out.u16(0)                  # tries
+    out.u32(0)                  # debug info
+    out.u32(len(units))
+    for unit in units:
+        out.u16(unit)
+    return out
+
+
+def _is_direct(m: DexMethod) -> bool:
+    return (m.access & (STATIC | CONSTRUCTOR | 2)) != 0
+
+
+def _class_data(pool: Pool, cls: DexClass, code_off: dict[str, int]) -> Out:
+    direct: list[int] = []
+    virtual: list[int] = []
+    flags: dict[int, int] = {}
+    offsets: dict[int, int] = {}
+    for m in cls.methods:
+        mid = pool.method_of(cls.name, m.name, m.ret, m.params)
+        flags[mid] = m.access | (NATIVE_FLAG if m.kind == NATIVE else 0)
+        key = str(mid)
+        offsets[mid] = code_off[key] if key in code_off else 0
+        if _is_direct(m):
+            direct.append(mid)
+        else:
+            virtual.append(mid)
+    direct.sort()
+    virtual.sort()
+    field_ids: list[int] = []
+    for field in cls.fields:
+        field_ids.append(pool.field_id[cls.name + " " + field.split(":")[0]])
+    field_ids.sort()
+    out = Out()
+    out.uleb(0)                 # static fields
+    out.uleb(len(field_ids))
+    out.uleb(len(direct))
+    out.uleb(len(virtual))
+    last = 0
+    for fid in field_ids:
+        out.uleb(fid - last)
+        out.uleb(PUBLIC)
+        last = fid
+    for group in [direct, virtual]:
+        last = 0
+        for mid in group:
+            out.uleb(mid - last)
+            out.uleb(flags[mid])
+            out.uleb(offsets[mid])
+            last = mid
+    return out
+
+
+def build_dex(classes: list[DexClass]) -> list[int]:
+    """The bytes of a classes.dex defining `classes` (a parent defined here must come first)."""
+    pool = Pool()
+    _declare(pool, classes)
+    pool.seal()
+
+    ids_off = 112
+    string_off = ids_off
+    type_off = string_off + 4 * len(pool.strings)
+    proto_off = type_off + 4 * len(pool.types)
+    field_off = proto_off + 12 * len(pool.protos)
+    method_off = field_off + 8 * len(pool.fields)
+    class_off = method_off + 8 * len(pool.methods)
+    data_off = class_off + 32 * len(classes)
+
+    data = Out()
+    code_off: dict[str, int] = {}
+    codes = 0
+    first_code = 0
+    for cls in classes:
+        for m in cls.methods:
+            if m.kind == NATIVE:
+                continue
+            data.align4()
+            at = data_off + data.size()
+            if codes == 0:
+                first_code = at
+            code_off[str(pool.method_of(cls.name, m.name, m.ret, m.params))] = at
+            body = _code(pool, cls, m)
+            data.add(body)
+            codes += 1
+
+    list_off: dict[str, int] = {}
+    lists = 0
+    first_list = 0
+    wanted: list[list[str]] = []
+    for key in pool.protos:
+        wanted.append(pool.proto_params[key])
+    for cls in classes:
+        wanted.append(cls.interfaces)
+    for types in wanted:
+        key = ",".join(types)
+        if len(types) == 0 or key in list_off:
+            continue
+        data.align4()
+        at = data_off + data.size()
+        if lists == 0:
+            first_list = at
+        list_off[key] = at
+        data.u32(len(types))
+        for desc in types:
+            data.u16(pool.type_id[desc])
+        lists += 1
+
+    first_string = data_off + data.size()
+    string_at: list[int] = []
+    for text in pool.strings:
+        string_at.append(data_off + data.size())
+        data.uleb(len(text))        # ASCII only, so UTF-16 length == len
+        for ch in text:
+            data.u8(ord(ch))
+        data.u8(0)
+
+    first_class_data = data_off + data.size()
+    class_data_at: list[int] = []
+    for cls in classes:
+        class_data_at.append(data_off + data.size())
+        body = _class_data(pool, cls, code_off)
+        data.add(body)
+
+    data.align4()
+    map_off = data_off + data.size()
+    kinds: list[int] = [0, 1, 2, 3, 4, 5, 6, 8193, 4097, 8194, 8192, 4096]
+    counts: list[int] = [1, len(pool.strings), len(pool.types), len(pool.protos), len(pool.fields),
+                         len(pool.methods), len(classes), codes, lists, len(pool.strings), len(classes), 1]
+    starts: list[int] = [0, string_off, type_off, proto_off, field_off, method_off, class_off,
+                         first_code, first_list, first_string, first_class_data, map_off]
+    used = 0
+    for count in counts:
+        if count > 0:
+            used += 1
+    data.u32(used)
+    for i in range(len(kinds)):
+        if counts[i] > 0:
+            data.u16(kinds[i])
+            data.u16(0)
+            data.u32(counts[i])
+            data.u32(starts[i])
+
+    out = Out()
+    for byte in [100, 101, 120, 10, 48, 51, 53, 0]:       # "dex\n035\0"
+        out.u8(byte)
+    for i in range(24):
+        out.u8(0)                                         # checksum + signature
+    out.u32(data_off + data.size())
+    out.u32(112)
+    out.u32(305419896)                                    # endian tag
+    out.u32(0)
+    out.u32(0)
+    out.u32(map_off)
+    out.u32(len(pool.strings))
+    out.u32(string_off)
+    out.u32(len(pool.types))
+    out.u32(type_off)
+    out.u32(len(pool.protos))
+    out.u32(proto_off if len(pool.protos) > 0 else 0)
+    out.u32(len(pool.fields))
+    out.u32(field_off if len(pool.fields) > 0 else 0)
+    out.u32(len(pool.methods))
+    out.u32(method_off if len(pool.methods) > 0 else 0)
+    out.u32(len(classes))
+    out.u32(class_off)
+    out.u32(data.size())
+    out.u32(data_off)
+    for at in string_at:
+        out.u32(at)
+    for desc in pool.types:
+        out.u32(pool.string_id[desc])
+    for key in pool.protos:
+        params = pool.proto_params[key]
+        out.u32(pool.string_id[_shorty(pool.proto_ret[key], params)])
+        out.u32(pool.type_id[pool.proto_ret[key]])
+        joined = ",".join(params)
+        out.u32(list_off[joined] if len(params) > 0 else 0)
+    for key in pool.fields:
+        item = pool.field_item[key]
+        out.u16(pool.type_id[item[0]])
+        out.u16(pool.type_id[item[2]])
+        out.u32(pool.string_id[item[1]])
+    for key in pool.methods:
+        item = pool.method_item[key]
+        out.u16(pool.type_id[item[0]])
+        out.u16(pool.proto_id[pool.method_proto[key]])
+        out.u32(pool.string_id[item[1]])
+    for i in range(len(classes)):
+        cls = classes[i]
+        out.u32(pool.type_id[cls.name])
+        out.u32(PUBLIC)
+        out.u32(pool.type_id[cls.parent])
+        out.u32(list_off[",".join(cls.interfaces)] if len(cls.interfaces) > 0 else 0)
+        out.u32(_NONE)
+        out.u32(0)
+        out.u32(class_data_at[i])
+        out.u32(0)
+    out.add(data)
+
+    digest = sha1(out.data, 32)
+    for i in range(20):
+        out.data[12 + i] = digest[i]
+    out.set32(8, adler32(out.data, 12))
+    return out.data

@@ -1,0 +1,12 @@
+
+[[package]]
+name = "tigr_checksums"
+version = "v0.3.1"
+url = "https://api.github.com/repos/conkiubebong/tigr_checksums/releases/assets/884795324"
+sha256 = "804c0f25989193b50be4da85ff9ff7a0ff31d131624770763b1af5676a39f02f"
+
+[[package]]
+name = "tigr_sha256"
+version = "v0.4.1"
+url = "https://api.github.com/repos/conkiubebong/tigr_sha256/releases/assets/913288824"
+sha256 = "93a80b3bc15254ff9cadd8f53c58bb8b948fecc3a19735f4ea48651426646ccd"

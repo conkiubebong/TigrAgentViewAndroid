@@ -1,0 +1,112 @@
+"""Touch and key events injected through the input manager, so they look like
+the touchscreen and the keyboard."""
+
+import time
+from android.jni import Jni, jfloat
+from display import service
+from gesture import jitter, swipe_path
+from platform_jni import JNI
+
+_DOWN = 0
+_UP = 1
+_MOVE = 2
+_TOUCHSCREEN = 4098
+_KEYBOARD = 257
+_FLAG_SOFT_KEYBOARD = 2
+_VIRTUAL_KEYBOARD = -1
+_MANAGER = "android/hardware/input/IInputManager"
+_EVENT = "android/view/InputEvent"
+
+
+def _now() -> int:
+    return JNI.call_static_long("android/os/SystemClock", "uptimeMillis", "()J", [])
+
+
+def _inject(event: int) -> None:
+    manager = JNI.call_static(_MANAGER + "$Stub", "asInterface", "(Landroid/os/IBinder;)Landroid/hardware/input/IInputManager;", [service("input")])
+    if not JNI.call_bool(manager, _MANAGER, "injectInputEvent", "(Landroid/view/InputEvent;I)Z", [event, 0]):
+        raise RuntimeError("input event rejected")
+
+
+class Finger:
+    """One finger; the Java arrays live as long as the local frame."""
+    properties: int
+    coords: int
+    point: int
+
+    def __init__(self):
+        kind = "android/view/MotionEvent$PointerProperties"
+        where = "android/view/MotionEvent$PointerCoords"
+        one = JNI.new(kind, "()V", [])
+        JNI.set_int(one, kind, "id", 0)
+        JNI.set_int(one, kind, "toolType", 1)       # finger
+        self.properties = JNI.new_array(kind, 1)
+        JNI.set_element(self.properties, 0, one)
+        self.point = JNI.new(where, "()V", [])
+        self.coords = JNI.new_array(where, 1)
+        JNI.set_element(self.coords, 0, self.point)
+
+    def send(self, down_time: int, event_time: int, action: int, x: float, y: float, pressure: float) -> None:
+        where = "android/view/MotionEvent$PointerCoords"
+        # MotionEvent axes: x, y, pressure, size
+        for axis, value in [(0, x), (1, y), (2, pressure), (3, 1.0)]:
+            JNI.call_void(self.point, where, "setAxisValue", "(IF)V", [axis, jfloat(value)])
+        one = jfloat(1.0)
+        buttons = 1 if action == _UP else 0
+        event = JNI.call_static("android/view/MotionEvent", "obtain",
+                                "(JJII[Landroid/view/MotionEvent$PointerProperties;[Landroid/view/MotionEvent$PointerCoords;IIFFIIII)Landroid/view/MotionEvent;",
+                                [down_time, event_time, action, 1, self.properties, self.coords,
+                                 0, buttons, one, one, -1, 0, _TOUCHSCREEN, 0])
+        _inject(event)
+        JNI.call_void(event, "android/view/MotionEvent", "recycle", "()V", [])
+        JNI.drop_local(event)
+
+
+def touch(x: float, y: float, press_ms: int, repeat: int, gap_ms: int, radius: float) -> None:
+    finger = Finger()
+    for i in range(repeat):
+        px = x + jitter(radius) if radius > 0.0 else x
+        py = y + jitter(radius) if radius > 0.0 else y
+        down = _now()
+        finger.send(down, _now(), _DOWN, px, py, 1.0)
+        time.sleep(float(max(0, press_ms)) / 1000.0)
+        finger.send(down, _now(), _UP, px, py, 0.0)
+        if i < repeat - 1 and gap_ms > 0:
+            time.sleep(float(gap_ms) / 1000.0)
+
+
+def swipe(x1: float, y1: float, x2: float, y2: float, duration_ms: int, steps: int, radius: float) -> None:
+    if steps < 1:
+        steps = 1
+    if radius > 0.0:
+        x1 += jitter(radius)
+        y1 += jitter(radius)
+        x2 += jitter(radius)
+        y2 += jitter(radius)
+    path = swipe_path(x1, y1, x2, y2, steps)
+    finger = Finger()
+    delay = max(0, duration_ms) // steps
+    down = _now()
+    moment = down
+    start = path[0]
+    finger.send(down, moment, _DOWN, start[0], start[1], 1.0)
+    last_x = start[0]
+    last_y = start[1]
+    for i in range(1, len(path)):
+        point = path[i]
+        last_x = point[0]
+        last_y = point[1]
+        moment += delay
+        finger.send(down, moment, _MOVE, last_x, last_y, 1.0)
+        time.sleep(float(delay) / 1000.0)
+    finger.send(down, _now(), _UP, last_x, last_y, 0.0)
+
+
+def key_combo(meta: int, key: int) -> None:
+    """Press and release `key` with `meta` folded into both events."""
+    down = _now()
+    for action in [_DOWN, _UP]:
+        event = JNI.new("android/view/KeyEvent", "(JJIIIIIIII)V",
+                        [down, _now(), action, key, 0, meta, _VIRTUAL_KEYBOARD, 0, _FLAG_SOFT_KEYBOARD, _KEYBOARD])
+        _inject(event)
+        JNI.drop_local(event)

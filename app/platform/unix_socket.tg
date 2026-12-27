@@ -1,0 +1,181 @@
+"""Abstract-namespace Unix sockets (bionic)."""
+
+import mem
+
+_AF_UNIX = 1
+_STREAM_CLOEXEC = 1 | 524288
+_SOL_SOCKET = 1
+_SO_PEERCRED = 17
+_MSG_NOSIGNAL = 16384
+
+
+@extern("C", dll="libc.so")
+def socket(domain: i32, kind: i32, protocol: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so")
+def bind(fd: i32, address: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="listen")
+def _listen(fd: i32, backlog: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so")
+def accept(fd: i32, address: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="connect")
+def _connect(fd: i32, address: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so")
+def getsockopt(fd: i32, level: i32, name: i32, value: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so")
+def recv(fd: i32, buf: int, size: usize, flags: i32) -> isize:
+    pass
+
+@extern("C", dll="libc.so")
+def send(fd: i32, buf: int, size: usize, flags: i32) -> isize:
+    pass
+
+@extern("C", dll="libc.so", name="close")
+def _close(fd: i32) -> i32:
+    pass
+
+
+def _address(name: str) -> tuple[int, int]:
+    """A sockaddr_un for `name` in the abstract namespace and its length."""
+    raw: list[u8] = name.encode_utf8z()
+    size = len(raw) - 1
+    if size > 107:
+        raise ValueError("socket name too long")
+    block = mem.alloc(110)
+    for i in range(110):
+        mem.write_u8(block + i, 0)
+    mem.write_u16(block, _AF_UNIX)
+    for i in range(size):
+        byte = int(raw[i])
+        mem.write_u8(block + 3 + i, byte)
+    return (block, 3 + size)
+
+
+def listen_abstract(name: str) -> int:
+    fd = int(socket(i32(_AF_UNIX), i32(_STREAM_CLOEXEC), i32(0)))
+    if fd < 0:
+        raise RuntimeError("socket failed")
+    block, size = _address(name)
+    bound = int(bind(i32(fd), block, u32(size)))
+    mem.free(block)
+    if bound != 0 or int(_listen(i32(fd), i32(8))) != 0:
+        _close(i32(fd))
+        raise RuntimeError("cannot listen on " + name)
+    return fd
+
+
+def accept_client(server: int) -> int:
+    return int(accept(i32(server), 0, 0))
+
+
+def peer_uid(fd: int) -> int:
+    """The uid on the other end, or -1."""
+    block = mem.alloc(16)
+    for i in range(16):
+        mem.write_u8(block + i, 0)
+    mem.write_u32(block + 12, 12)
+    result = int(getsockopt(i32(fd), i32(_SOL_SOCKET), i32(_SO_PEERCRED), block, block + 12))
+    uid = mem.read_u32(block + 4) if result == 0 else -1
+    mem.free(block)
+    return uid
+
+
+def close(fd: int) -> None:
+    _close(i32(fd))
+
+
+def write_all(fd: int, data: int, size: int) -> bool:
+    done = 0
+    while done < size:
+        sent = int(send(i32(fd), data + done, usize(size - done), i32(_MSG_NOSIGNAL)))
+        if sent <= 0:
+            return False
+        done += sent
+    return True
+
+
+def write_line(fd: int, text: str) -> bool:
+    raw: list[u8] = (text + "\n").encode_utf8z()
+    size = len(raw) - 1
+    block = mem.alloc(size)
+    for i in range(size):
+        byte = int(raw[i])
+        mem.write_u8(block + i, byte)
+    ok = write_all(fd, block, size)
+    mem.free(block)
+    return ok
+
+
+@extern("C", dll="libc.so")
+def poll(entries: int, count: u64, timeout: i32) -> i32:
+    pass
+
+
+def wait_readable(fd: int, timeout_ms: int) -> bool:
+    """False when nothing arrived in time."""
+    entry = mem.alloc(8)
+    mem.write_u32(entry, fd)
+    mem.write_u32(entry + 4, 1)          # POLLIN, no events returned yet
+    result = int(poll(entry, u64(1), i32(timeout_ms)))
+    mem.free(entry)
+    return result != 0
+
+
+class LineReader:
+    """Lines from a socket; a line longer than `limit` ends the connection."""
+    fd: int
+    limit: int
+    pending: list[u8]
+    chunk: int
+    scanned: int
+
+    def __init__(self, fd: int, limit: int):
+        self.fd = fd
+        self.limit = limit
+        self.pending = []
+        self.scanned = 0
+        self.chunk = mem.alloc(4096)
+
+    def close(self) -> None:
+        mem.free(self.chunk)
+        self.chunk = 0
+
+    def idle_for(self, timeout_ms: int) -> bool:
+        return len(self.pending) == 0 and not wait_readable(self.fd, timeout_ms)
+
+    def read_line(self) -> tuple[bool, str]:
+        line: list[u8] = []
+        while True:
+            for i in range(self.scanned, len(self.pending)):
+                if int(self.pending[i]) == 10:
+                    for k in range(i):
+                        byte = self.pending[k]
+                        line.append(byte)
+                    rest: list[u8] = []
+                    for k in range(i + 1, len(self.pending)):
+                        byte = self.pending[k]
+                        rest.append(byte)
+                    self.pending = rest
+                    self.scanned = 0
+                    if len(line) > 0 and int(line[len(line) - 1]) == 13:
+                        line.pop()
+                    return (True, line.decode_utf8())
+            self.scanned = len(self.pending)
+            if len(self.pending) > self.limit:
+                return (False, "")
+            got = int(recv(i32(self.fd), self.chunk, usize(4096), i32(0)))
+            if got <= 0:
+                return (False, "")
+            for i in range(got):
+                self.pending.append(u8(mem.read_u8(self.chunk + i)))

@@ -1,0 +1,457 @@
+"""findimage and findcolor over raw RGBA pixels (no Android types).
+
+The score is the zero-mean normalised cross-correlation at full resolution
+(OpenCV's TM_CCOEFF_NORMED). Candidates come from a search over box-shrunk
+copies, so a screen is scanned without a full-resolution pass everywhere."""
+
+import math
+import mem
+
+_FLAT_VARIANCE = 12
+
+
+class Pixels:
+    """A view of RGBA_8888 memory owned by the caller."""
+    data: int
+    width: int
+    height: int
+    stride: int          # bytes per row
+
+    def __init__(self, data: int, width: int, height: int, stride: int):
+        self.data = data
+        self.width = width
+        self.height = height
+        self.stride = stride
+
+
+class Gray:
+    data: int
+    width: int
+    height: int
+
+    def __init__(self, width: int, height: int):
+        self.width = width
+        self.height = height
+        self.data = mem.alloc(width * height if width * height > 0 else 1)
+
+    def free(self) -> None:
+        mem.free(self.data)
+        self.data = 0
+
+
+class Hit:
+    x: int               # centre of the match
+    y: int
+    score: float
+
+    def __init__(self, x: int, y: int, score: float):
+        self.x = x
+        self.y = y
+        self.score = score
+
+
+class Region:
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+    def __init__(self, x1: int, y1: int, x2: int, y2: int):
+        self.x1 = x1
+        self.y1 = y1
+        self.x2 = x2
+        self.y2 = y2
+
+
+def gray_from(pixels: Pixels, region: Region) -> Gray:
+    """The luma of `region` (already clipped to the picture)."""
+    out = Gray(region.x2 - region.x1, region.y2 - region.y1)
+    to = out.data
+    y = region.y1
+    while y < region.y2:
+        at = pixels.data + y * pixels.stride + region.x1 * 4
+        end = at + out.width * 4
+        while at < end:
+            rgb = mem.read_u32(at)
+            luma = ((rgb & 255) * 4899 + ((rgb >> 8) & 255) * 9617 + ((rgb >> 16) & 255) * 1868 + 8192) >> 14
+            mem.write_u8(to, luma)
+            to += 1
+            at += 4
+        y += 1
+    return out
+
+
+def clip(width: int, height: int, region: Region) -> Region:
+    return Region(max(0, region.x1), max(0, region.y1), min(width, region.x2), min(height, region.y2))
+
+
+def _shrink(image: Gray, factor: int) -> Gray:
+    out = Gray(image.width // factor, image.height // factor)
+    area = factor * factor
+    for y in range(out.height):
+        for x in range(out.width):
+            total = 0
+            at = image.data + y * factor * image.width + x * factor
+            for row in range(factor):
+                for column in range(factor):
+                    total += mem.read_u8(at + column)
+                at += image.width
+            mem.write_u8(out.data + y * out.width + x, total // area)
+    return out
+
+
+class _Template:
+    """The template's sums, computed once, and its pixels as i16."""
+    total: int
+    spread: float        # n * sum(b*b) - sum(b)^2
+    words: int
+    width: int
+    height: int
+
+    def __init__(self, image: Gray):
+        total = 0
+        squares = 0
+        n = image.width * image.height
+        self.words = mem.alloc(n * 2 if n > 0 else 2)
+        for i in range(n):
+            v = mem.read_u8(image.data + i)
+            mem.write_u16(self.words + i * 2, v)
+            total += v
+            squares += v * v
+        self.total = total
+        self.spread = float(n) * float(squares) - float(total) * float(total)
+        self.width = image.width
+        self.height = image.height
+
+    def free(self) -> None:
+        mem.free(self.words)
+
+
+def _centred(image: Gray) -> Gray:
+    """Each pixel minus 128, as i8: what the dot kernel reads."""
+    out = Gray(image.width, image.height)
+    n = image.width * image.height
+    i = 0
+    while i + 8 <= n:
+        mem.write_u64(out.data + i, mem.read_u64(image.data + i) ^ -9187201950435737472)
+        i += 8
+    while i < n:
+        mem.write_u8(out.data + i, mem.read_u8(image.data + i) ^ 128)
+        i += 1
+    return out
+
+
+def _value(centred: Gray, x: int, y: int, mark: _Template, sum_a: int, squares: int) -> float:
+    """The score at corner (x, y), given the window's sum and sum of squares."""
+    w = mark.width
+    n = w * mark.height
+    spread = float(n) * float(squares) - float(sum_a) * float(sum_a)
+    if spread <= 0.0:
+        return 0.0
+    cross = 128 * mark.total
+    row = centred.data + y * centred.width + x
+    words = mark.words
+    for line in range(mark.height):
+        cross += mem.dot_i8_i16_span(row, words, w)
+        row += centred.width
+        words += w * 2
+    value = (float(n) * float(cross) - float(sum_a) * float(mark.total)) / math.sqrt(spread * mark.spread)
+    if value < 0.0:
+        return 0.0
+    return value if value < 1.0 else 1.0
+
+def _keep(best: list[Hit], limit: int, x: int, y: int, score: float) -> None:
+    """Insert into a list kept in falling score order."""
+    if len(best) == limit and score <= best[limit - 1].score:
+        return
+    at = len(best)
+    while at > 0 and best[at - 1].score < score:
+        at -= 1
+    best.insert(at, Hit(x, y, score))
+    if len(best) > limit:
+        best.pop()
+
+
+def _factor(mark: Gray) -> int:
+    side = min(mark.width, mark.height)
+    if side >= 64:
+        return 8
+    if side >= 32:
+        return 4
+    if side >= 12:
+        return 2
+    return 1
+
+
+class _Integral:
+    """Running sums of a picture and of its squares, for O(1) window totals."""
+    sums: int
+    squares: int
+    stride: int          # entries per row
+
+    def __init__(self, image: Gray):
+        self.stride = image.width + 1
+        entries = self.stride * (image.height + 1)
+        self.sums = mem.alloc(entries * 8)
+        self.squares = mem.alloc(entries * 8)
+        for x in range(self.stride):
+            mem.write_u64(self.sums + x * 8, 0)
+            mem.write_u64(self.squares + x * 8, 0)
+        for y in range(image.height):
+            total = 0
+            squared = 0
+            here = (y + 1) * self.stride * 8
+            above = y * self.stride * 8
+            mem.write_u64(self.sums + here, 0)
+            mem.write_u64(self.squares + here, 0)
+            row = image.data + y * image.width
+            for x in range(image.width):
+                v = mem.read_u8(row + x)
+                total += v
+                squared += v * v
+                step = (x + 1) * 8
+                mem.write_u64(self.sums + here + step, mem.read_u64(self.sums + above + step) + total)
+                mem.write_u64(self.squares + here + step, mem.read_u64(self.squares + above + step) + squared)
+
+    def free(self) -> None:
+        mem.free(self.sums)
+        mem.free(self.squares)
+
+
+def _window(table: int, stride: int, x: int, y: int, w: int, h: int) -> int:
+    top = table + y * stride * 8
+    bottom = table + (y + h) * stride * 8
+    return mem.read_u64(bottom + (x + w) * 8) - mem.read_u64(bottom + x * 8) - mem.read_u64(top + (x + w) * 8) + mem.read_u64(top + x * 8)
+
+
+def _coarse(centred: Gray, table: _Integral, mark: _Template, keep: int) -> list[Hit]:
+    """The best `keep` corners of the whole (shrunk) screen."""
+    best: list[Hit] = []
+    w = mark.width
+    h = mark.height
+    floor = 0.0
+    for y in range(centred.height - h + 1):
+        for x in range(centred.width - w + 1):
+            sum_a = _window(table.sums, table.stride, x, y, w, h)
+            squares = _window(table.squares, table.stride, x, y, w, h)
+            value = _value(centred, x, y, mark, sum_a, squares)
+            if value > floor:
+                _keep(best, keep, x, y, value)
+                if len(best) == keep:
+                    floor = best[keep - 1].score
+    return best
+
+def _cut(image: Gray, left: int, top: int, width: int, height: int) -> Gray:
+    out = Gray(width, height)
+    for y in range(height):
+        mem.copy(out.data + y * width, image.data + (top + y) * image.width + left, width)
+    return out
+
+
+def _refine(screen: Gray, centred: Gray, mark: _Template, start: Hit, reach: int) -> Hit:
+    """The best full-resolution corner within `reach` of `start`: every second
+    pixel first when the window is wide, then the neighbours of the winner."""
+    last_x = screen.width - mark.width
+    last_y = screen.height - mark.height
+    centre_x = min(max(start.x, 0), last_x)
+    centre_y = min(max(start.y, 0), last_y)
+    # totals of the patch every tried window lies in
+    left = max(0, centre_x - reach - 1)
+    top = max(0, centre_y - reach - 1)
+    patch = _cut(screen, left, top, min(screen.width, centre_x + reach + 1 + mark.width) - left,
+                 min(screen.height, centre_y + reach + 1 + mark.height) - top)
+    table = _Integral(patch)
+    patch.free()
+    step = 2 if reach > 2 else 1
+    best = Hit(centre_x, centre_y, -1.0)
+    while step >= 1:
+        for y in range(max(0, centre_y - reach), min(last_y, centre_y + reach) + 1, step):
+            for x in range(max(0, centre_x - reach), min(last_x, centre_x + reach) + 1, step):
+                sum_a = _window(table.sums, table.stride, x - left, y - top, mark.width, mark.height)
+                squares = _window(table.squares, table.stride, x - left, y - top, mark.width, mark.height)
+                value = _value(centred, x, y, mark, sum_a, squares)
+                if value > best.score:
+                    best = Hit(x, y, value)
+        centre_x = best.x
+        centre_y = best.y
+        reach = 1
+        step -= 1
+    table.free()
+    return best
+
+
+def _search(screen: Gray, mark: Gray, keep: int, single: bool, threshold: float) -> list[Hit]:
+    """Candidate corners refined at full resolution. The template is shrunk at
+    two phases per axis, so one copy nearly lines up with the screen's grid."""
+    factor = _factor(mark)
+    stride = factor // 2 if factor > 1 else 1
+    width = (mark.width - factor + 1) // factor * factor
+    height = (mark.height - factor + 1) // factor * factor
+    shrunk = _shrink(screen, factor)
+    table = _Integral(shrunk)
+    small_centred = _centred(shrunk)
+    shrunk.free()
+    centred = _centred(screen)
+    full = _Template(mark)
+    near_x = max(1, mark.width // 2)
+    near_y = max(1, mark.height // 2)
+    reach = factor // 2 + 1 if factor > 1 else 0
+    found: list[Hit] = []
+    tried: list[Hit] = []
+    finished = False
+    for phase_y in range(0, factor, stride):
+        for phase_x in range(0, factor, stride):
+            if finished:
+                continue
+            cut = _cut(mark, phase_x, phase_y, width, height)
+            small = _shrink(cut, factor)
+            cut.free()
+            small_mark = _Template(small)
+            small.free()
+            spots: list[Hit] = []
+            if small_mark.spread > 0.0:
+                spots = _coarse(small_centred, table, small_mark, keep)
+            small_mark.free()
+            for spot in spots:
+                corner = Hit(spot.x * factor - phase_x, spot.y * factor - phase_y, spot.score)
+                # not worth a full look: far below the threshold, or already known
+                skip = spot.score < threshold - 0.45
+                for other in tried:
+                    if abs(other.x - corner.x) <= factor and abs(other.y - corner.y) <= factor:
+                        skip = True
+                for other in found:
+                    if other.score >= threshold and abs(other.x - corner.x) < near_x and abs(other.y - corner.y) < near_y:
+                        skip = True
+                if skip:
+                    continue
+                tried.append(corner)
+                best = _refine(screen, centred, full, corner, reach)
+                _keep(found, keep * 4, best.x, best.y, best.score)
+                if single and best.score > 0.99:
+                    finished = True
+                    break
+    full.free()
+    centred.free()
+    small_centred.free()
+    table.free()
+    return found
+
+def _flat(mark: Gray) -> bool:
+    sums = _Template(mark)
+    sums.free()
+    n = mark.width * mark.height
+    return n == 0 or sums.spread / (float(n) * float(n)) < float(_FLAT_VARIANCE)
+
+
+def find_images(pixels: Pixels, template: Pixels, threshold: float, region: Region, limit: int) -> list[Hit]:
+    """Matches at or above `threshold`, strongest first, one per template-sized
+    neighbourhood, at most `limit`. Centres are in picture coordinates."""
+    result: list[Hit] = []
+    area = clip(pixels.width, pixels.height, region)
+    w = template.width
+    h = template.height
+    if w <= 0 or h <= 0 or w > area.x2 - area.x1 or h > area.y2 - area.y1:
+        return result
+    mark = gray_from(template, Region(0, 0, w, h))
+    if _flat(mark):
+        mark.free()
+        return result
+    screen = gray_from(pixels, area)
+    near_x = max(1, w // 2)
+    near_y = max(1, h // 2)
+    hits = _search(screen, mark, max(8, limit), limit == 1, threshold)
+    screen.free()
+    mark.free()
+    for hit in hits:
+        if hit.score < threshold or len(result) >= limit:
+            break
+        x = area.x1 + hit.x + w // 2
+        y = area.y1 + hit.y + h // 2
+        duplicate = False
+        for kept in result:
+            if abs(kept.x - x) < near_x and abs(kept.y - y) < near_y:
+                duplicate = True
+        if not duplicate:
+            result.append(Hit(x, y, hit.score))
+    return result
+
+
+class ColorSpec:
+    """`RRGGBB[,RRGGBB,dx,dy]...`: the anchor, then colours at offsets from it."""
+    colors: list[int]
+    dx: list[int]
+    dy: list[int]
+
+    def __init__(self, text: str):
+        parts = text.split(",")
+        self.colors = []
+        self.dx = []
+        self.dy = []
+        self.colors.append(_hex(parts[0]))
+        self.dx.append(0)
+        self.dy.append(0)
+        i = 1
+        while i + 2 < len(parts):
+            self.colors.append(_hex(parts[i]))
+            self.dx.append(int(parts[i + 1].strip()))
+            self.dy.append(int(parts[i + 2].strip()))
+            i += 3
+
+
+def _hex(text: str) -> int:
+    value = 0
+    digits = 0
+    for ch in text.replace("#", "").strip():
+        code = ord(ch)
+        digit = -1
+        if 48 <= code <= 57:
+            digit = code - 48
+        elif 65 <= code <= 70:
+            digit = code - 55
+        elif 97 <= code <= 102:
+            digit = code - 87
+        if digit < 0:
+            raise ValueError("bad colour: " + text)
+        value = value * 16 + digit
+        digits += 1
+    if digits == 0 or digits > 8:
+        raise ValueError("bad colour: " + text)
+    return value & 16777215
+
+
+def _near(pixel: int, rgb: int, tolerance: int) -> bool:
+    """`pixel` is RGBA memory read as a little-endian word; `rgb` is 0xRRGGBB."""
+    red = (pixel & 255) - ((rgb >> 16) & 255)
+    green = ((pixel >> 8) & 255) - ((rgb >> 8) & 255)
+    blue = ((pixel >> 16) & 255) - (rgb & 255)
+    return -tolerance <= red <= tolerance and -tolerance <= green <= tolerance and -tolerance <= blue <= tolerance
+
+
+def find_color(pixels: Pixels, spec: ColorSpec, tolerance: int, region: Region) -> list[Hit]:
+    """The first point, row by row, where every colour of `spec` appears; empty when none."""
+    result: list[Hit] = []
+    area = clip(pixels.width, pixels.height, region)
+    slack = max(0, tolerance)
+    anchor = spec.colors[0]
+    for y in range(area.y1, area.y2):
+        row = pixels.data + y * pixels.stride
+        for x in range(area.x1, area.x2):
+            if not _near(mem.read_u32(row + x * 4), anchor, slack):
+                continue
+            all_match = True
+            k = 1
+            while k < len(spec.colors):
+                px = x + spec.dx[k]
+                py = y + spec.dy[k]
+                wanted = spec.colors[k]
+                if px < 0 or py < 0 or px >= pixels.width or py >= pixels.height:
+                    all_match = False
+                    break
+                if not _near(mem.read_u32(pixels.data + py * pixels.stride + px * 4), wanted, slack):
+                    all_match = False
+                    break
+                k += 1
+            if all_match:
+                result.append(Hit(x, y, 1.0))
+                return result
+    return result

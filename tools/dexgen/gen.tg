@@ -1,0 +1,24 @@
+"""Writes classes.dex: the Java classes the APK needs, all native."""
+
+import fs
+import sys
+from dex import *
+
+
+def _classes() -> list[DexClass]:
+    main = DexClass("Lcom/daomai/agent/Main;", "Ljava/lang/Object;")
+    main.methods.append(DexMethod("<clinit>", "V", [], STATIC | CONSTRUCTOR, LOAD_CLASSPATH))
+    main.methods.append(DexMethod("<init>", "V", [], PUBLIC | CONSTRUCTOR, SUPER_INIT))
+    main.methods.append(DexMethod("main", "V", ["[Ljava/lang/String;"], PUBLIC | STATIC, NATIVE))
+    return [main]
+
+
+def run() -> None:
+    args = sys.argv
+    target = args[1] if len(args) > 1 else "classes.dex"
+    data = build_dex(_classes())
+    fs.write_bytes(target, data)
+    print("classes.dex " + str(len(data)) + " bytes")
+
+
+run()

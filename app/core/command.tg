@@ -1,0 +1,32 @@
+"""Parsing request lines and writing replies."""
+
+
+def words_of(line: str) -> list[str]:
+    words: list[str] = []
+    for part in line.replace("\t", " ").split(" "):
+        if len(part) > 0:
+            words.append(part)
+    return words
+
+
+def number(words: list[str], at: int, missing: float) -> float:
+    """Word `at` as a number; `missing` when absent or not a number."""
+    if at >= len(words):
+        return missing
+    try:
+        return float(words[at])
+    except ValueError:
+        return missing
+
+
+def whole(words: list[str], at: int, missing: int) -> int:
+    return int(number(words, at, float(missing)))
+
+
+def three_places(value: float) -> str:
+    """`value` (0 or more) with three decimals and a dot."""
+    milli = int(value * 1000.0 + 0.5)
+    rest = str(milli % 1000)
+    while len(rest) < 3:
+        rest = "0" + rest
+    return str(milli // 1000) + "." + rest

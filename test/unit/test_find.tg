@@ -1,0 +1,69 @@
+import mem
+import time
+from find import *
+
+
+def make(width: int, height: int, seed: int) -> Pixels:
+    data = mem.alloc(width * height * 4)
+    state = seed
+    for y in range(height):
+        for x in range(width):
+            # blocks with some noise, like a user interface
+            state = (state * 1103515245 + 12345) & 2147483647
+            base = ((x // 24) * 37 + (y // 16) * 61 + seed) % 200
+            v = base + (state >> 16) % 24
+            mem.write_u32(data + (y * width + x) * 4, v | (((v * 3) % 256) << 8) | (((v * 7) % 256) << 16) | 4278190080)
+    return Pixels(data, width, height, width * 4)
+
+
+def paste(to: Pixels, what: Pixels, left: int, top: int) -> None:
+    for y in range(what.height):
+        mem.copy(to.data + ((top + y) * to.width + left) * 4, what.data + y * what.stride, what.width * 4)
+
+
+def check(ok: bool, what: str) -> None:
+    if not ok:
+        raise RuntimeError("FAIL " + what)
+    print("PASS " + what)
+
+
+def main() -> None:
+    screen = make(540, 1110, 7)
+    mark = make(72, 56, 991)
+    paste(screen, mark, 333, 777)
+    paste(screen, mark, 41, 130)
+    whole = Region(0, 0, screen.width, screen.height)
+    started = time.time()
+    one = find_images(screen, mark, 0.9, Region(200, 500, 540, 1110), 1)
+    print("one", time.time() - started)
+    check(len(one) == 1 and one[0].x == 333 + 36 and one[0].y == 777 + 28 and one[0].score > 0.999, "single match in a region")
+    every = find_images(screen, mark, 0.9, whole, 32)
+    check(len(every) == 2, "both copies found, got " + str(len(every)))
+    odd = make(20, 18, 5151)
+    paste(screen, odd, 101, 403)
+    small = find_images(screen, odd, 0.95, whole, 1)
+    check(len(small) == 1 and small[0].x == 111 and small[0].y == 412, "small template at an odd position")
+    check(len(find_images(screen, make(64, 64, 31337), 0.9, whole, 1)) == 0, "absent template")
+    flat = make(8, 8, 1)
+    for i in range(64):
+        mem.write_u32(flat.data + i * 4, 4286611584)
+    check(len(find_images(screen, flat, 0.5, whole, 1)) == 0, "flat template rejected")
+
+    big_screen = make(1080, 2340, 3)
+    big = make(170, 160, 424242)
+    paste(big_screen, big, 873, 1677)
+    started = time.time()
+    found = find_images(big_screen, big, 0.9, Region(0, 0, 1080, 2340), 1)
+    print("full screen, large template", time.time() - started)
+    check(len(found) == 1 and found[0].x == 958 and found[0].y == 1757, "large template")
+    started = time.time()
+    print(len(find_images(big_screen, make(72, 56, 5), 0.9, Region(0, 0, 1080, 2340), 1)), "absent, medium", time.time() - started)
+
+    mem.write_u32(screen.data + (900 * 540 + 17) * 4, 4278190080 | 18 | (52 << 8) | (86 << 16))
+    mem.write_u32(screen.data + (903 * 540 + 22) * 4, 4278190080 | 254 | (1 << 8) | (2 << 16))
+    hit = find_color(screen, ColorSpec("#123456,FE0102,5,3"), 0, whole)
+    check(len(hit) == 1 and hit[0].x == 17 and hit[0].y == 900, "multi colour")
+    check(len(find_color(screen, ColorSpec("123456,FE0102,5,4"), 0, whole)) == 0, "wrong offset")
+
+
+main()

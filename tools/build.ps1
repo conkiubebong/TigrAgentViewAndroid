@@ -1,0 +1,52 @@
+# Builds work/daomai.apk. Android SDK tools only package it (aapt2, zipalign,
+# apksigner); every byte of code comes from Tigr.
+param([string]$Daomai = 'daomai', [string]$TigrAndroid = 'E:\github\tigr_android',
+    [int]$VersionCode = 1, [string]$VersionName = '1.0',
+    [string]$Keystore = '', [string]$KeyPassFile = '', [string]$KeyAlias = 'daomai')
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$work = Join-Path $root 'work'
+$out = Join-Path $work 'apk'
+$stage = Join-Path $work 'stage'
+$sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
+$bt = Join-Path $sdk 'build-tools\34.0.0'
+$platform = Join-Path $sdk 'platforms\android-35\android.jar'
+
+function Invoke-Step([string]$What, [scriptblock]$Run) { & $Run; if ($LASTEXITCODE -ne 0) { throw "$What failed ($LASTEXITCODE)" } }
+
+foreach ($dir in $out, $stage) { if (Test-Path $dir) { Remove-Item $dir -Recurse -Force } }
+New-Item -ItemType Directory -Force $stage, "$out\lib\arm64-v8a", "$out\assets" | Out-Null
+
+# classes.dex
+Invoke-Step 'dexgen build' { & $Daomai build "$root\tools\dexgen\gen.tg" --path "$root\tools\dexgen" -o "$work\gen.exe" | Out-Null }
+Invoke-Step 'dexgen' { & "$work\gen.exe" "$out\classes.dex" }
+
+# libapp.so
+Copy-Item "$root\app\platform\*.tg", "$root\app\core\*.tg" $stage
+Copy-Item "$TigrAndroid\android" $stage -Recurse
+[IO.File]::WriteAllText("$stage\tigr.toml", "[package]`nname = `"tigragent`"`nversion = `"0.1.0`"`n`n[[lib]]`nname = `"app`"`npath = `"main.tg`"`n")
+Invoke-Step 'libapp.so' { & $Daomai build --manifest-path "$stage\tigr.toml" --lib --target=android-arm64 --release -o "$out\lib\arm64-v8a\libapp.so" }
+
+# APK
+[IO.File]::WriteAllText("$out\assets\dmv_build.txt", "$VersionCode")
+Invoke-Step 'aapt2 compile' { & "$bt\aapt2.exe" compile --dir "$root\resources\res" -o "$out\res.zip" }
+Invoke-Step 'aapt2 link' { & "$bt\aapt2.exe" link -I $platform --manifest "$root\resources\AndroidManifest.xml" --min-sdk-version 23 --target-sdk-version 36 --version-code $VersionCode --version-name $VersionName --replace-version -o "$out\unsigned.apk" "$out\res.zip" }
+Push-Location $out
+try {
+    Invoke-Step 'add dex' { jar uf unsigned.apk classes.dex assets/dmv_build.txt }
+    # stored, so the linker can load it from inside the APK
+    Invoke-Step 'add lib' { jar uf0 unsigned.apk lib/arm64-v8a/libapp.so }
+} finally { Pop-Location }
+Invoke-Step zipalign { & "$bt\zipalign.exe" -f -p 4 "$out\unsigned.apk" "$out\aligned.apk" }
+if ($Keystore -eq '') {
+    $Keystore = Join-Path $work 'debug.keystore'
+    $KeyAlias = 'debug'
+    $KeyPassFile = Join-Path $work 'debug.pass'
+    [IO.File]::WriteAllText($KeyPassFile, 'android')
+    if (-not (Test-Path $Keystore)) {
+        Invoke-Step keytool { keytool -genkeypair -keystore $Keystore -storepass android -keypass android -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Tigr Debug' }
+    }
+}
+Invoke-Step apksigner { & "$bt\apksigner.bat" sign --ks $Keystore --ks-key-alias $KeyAlias --ks-pass "file:$KeyPassFile" --out "$work\daomai.apk" "$out\aligned.apk" }
+"built $work\daomai.apk ($((Get-Item "$work\daomai.apk").Length) bytes)"

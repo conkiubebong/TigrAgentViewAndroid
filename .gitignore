@@ -1,0 +1,9 @@
+work/
+modules/
+__tgcache__/
+*.exe
+*.apk
+*.jks
+*.keystore
+*.pass
+*.key
