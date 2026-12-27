@@ -15,6 +15,7 @@ from app.server.agent.trust import Trust
 SERVER_NAME = "daomai-gateway"
 _ALPN = "daomai-control/1"
 _HEARTBEAT_MS = 10000
+_RETRY_QUIC_MS = 30000        # then the caller tries QUIC again
 
 
 class ControlSession:
@@ -58,6 +59,8 @@ class ControlSession:
         poll = Poll()
         try:
             while self.link.error == "":
+                if self.welcomed and now_ms() - self.started > _RETRY_QUIC_MS and len(self.calls.running) == 0:
+                    return
                 poll.clear()
                 self.link.watch(poll)
                 self.calls.watch(poll)

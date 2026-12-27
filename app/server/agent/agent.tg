@@ -4,12 +4,15 @@ import time
 from app.core.agent.file_policy import PRIVATE_DIR
 from app.platform.linux.files import random_bytes
 from app.platform.linux.process import ignore_signals, now_ms
+from app.platform.linux.run import run
 from app.platform.linux.sockets import abstract_listen
 from app.server.agent.calls import Daemon
 from app.server.agent.control_session import control_session
 from app.server.agent.device import VERSION, Identity
+from app.server.agent.quic_session import quic_session
 from app.server.agent.settings import parse_settings
 from app.server.agent.trust import Trust
+from app.server.agent.video_feed import Counters
 
 
 def _jitter(limit_ms: int) -> int:
@@ -26,6 +29,8 @@ def agent_main(args: list[str]) -> int:
         print(str(problem))
         return 2
     ignore_signals()
+    # a killed agent leaves its video servers to init; other owners' are not ours
+    run("/system/bin/pkill", ["-P", "1", "-f", "com.genymobile.scrcpy.Server 4.1-daomai scid="])
     # one agent per phone; the kernel releases the name when the holder dies
     lock = "daomai_agent" if settings.state == PRIVATE_DIR else "daomai_agent:" + settings.state
     if abstract_listen(lock) < 0:
@@ -36,13 +41,22 @@ def agent_main(args: list[str]) -> int:
     trust = Trust(settings.pin, settings.state)
     daemon = Daemon(settings.jar)
     print("daomai agent " + VERSION + " for " + identity.device_id)
+    counters = Counters()
     backoff = 500
     while True:
         started = now_ms()
         try:
-            control_session(settings, identity, trust, daemon)
+            quic_session(settings, identity, trust, daemon, counters)
         except RuntimeError as problem:
-            print("session ended: " + str(problem))
+            print("QUIC session ended: " + str(problem))
+            if now_ms() - started < 30000:
+                # UDP may be blocked: keep the phone reachable meanwhile
+                try:
+                    control_session(settings, identity, trust, daemon)
+                except RuntimeError as fallback:
+                    print("fallback session ended: " + str(fallback))
+                except ValueError as fallback:
+                    print("bad data from the gateway: " + str(fallback))
         except ValueError as problem:
             print("bad data from the gateway: " + str(problem))
         if now_ms() - started > 30000:

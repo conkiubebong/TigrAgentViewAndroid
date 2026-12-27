@@ -2,8 +2,8 @@
 
 import mem
 from app.platform.linux.fd import close, close_on_exec, EAGAIN, EINTR, errno, set_nonblocking
-from app.platform.linux.files import open_path, open_read, read_text
-from app.platform.linux.memory import c_string
+from app.platform.linux.files import open_path, open_read, read_file
+from app.platform.linux.memory import c_string, text_of_bytes
 
 
 @extern("C", dll="libc.so", name="read")
@@ -130,10 +130,14 @@ def _free_pointers(table: int, count: int) -> None:
 
 def environment() -> list[str]:
     out: list[str] = []
-    text = read_text("/proc/self/environ", 262144)
-    for item in text.split(chr(0)):
-        if item != "":
-            out.append(item)
+    item: list[int] = []
+    # split the bytes: decoding the whole block stops at the first NUL
+    for byte in read_file("/proc/self/environ", 262144):
+        if byte != 0:
+            item.append(byte)
+        elif len(item) > 0:
+            out.append(text_of_bytes(item))
+            item = []
     return out
 
 

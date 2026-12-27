@@ -75,6 +75,15 @@ class QuicConnection:
             q.send_limit = q.peer.max_data
             q.uni_limit = q.peer.streams_uni
 
+    def _progress(self) -> str:
+        """How far a handshake got, for the error message."""
+        q = self.q
+        text = ""
+        for space in q.spaces:
+            text += ("[" if space.ready else "[no keys ") + "sent " + str(space.next_number) + " heard " + str(len(space.received.starts))
+            text += " in flight " + str(len(space.in_flight)) + " crypto " + str(space.crypto_in.next) + "]"
+        return text
+
     def watch(self, poll: Poll) -> None:
         poll.add(self.q.fd)
 
@@ -192,6 +201,15 @@ class QuicConnection:
             total += stream.end() - stream.next
         return total
 
+    def queued_streams(self) -> int:
+        """One-way streams with bytes not yet sent once."""
+        count = 0
+        for id in self.q.outgoing:
+            stream = self.q.outgoing[id]
+            if id != 0 and stream.next < stream.end():
+                count += 1
+        return count
+
     def send_datagram(self, data: list[int]) -> bool:
         if self.q.peer.max_datagram < len(data) + 3 or len(self.q.datagrams) >= 32:
             return False
@@ -263,7 +281,7 @@ def quic_open(host: str, port: int, server_name: str, alpn: str, pin: list[int],
         out.watch(poll)
         poll.wait(out.wait_ms(100))
         if now_ms() > deadline:
-            state.error = "QUIC handshake timed out"
+            state.error = "QUIC handshake timed out (" + out._progress() + ")"
     # the client's Finished is queued: send it
     if state.error == "":
         out.run()

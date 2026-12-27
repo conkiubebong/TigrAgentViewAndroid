@@ -87,6 +87,7 @@ class Message:
     request_id: int
     kind: int
     body: Fields
+    raw: list[int]
 
     def __init__(self, data: list[int]):
         """Raises ValueError on bytes that are not an envelope."""
@@ -98,6 +99,7 @@ class Message:
             if item.number >= HELLO and item.number <= SET_VIDEO:
                 self.kind = item.number
                 inner = item.data
+        self.raw = inner
         self.body = Fields(inner)
 
 

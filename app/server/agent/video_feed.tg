@@ -1,0 +1,140 @@
+"""The video socket of a server: cuts it into access units and sends each on
+its own stream. When the uplink falls behind, everything up to the next
+keyframe is dropped so the decoder's reference chain stays whole."""
+
+from app.core.protocol.gateway import AU_FLAG_KEY, AU_FLAG_LARGE, MAX_AU, au_header, video_session_message
+from app.platform.linux.memory import Buf, equal
+from app.platform.linux.quic.connection import QuicConnection
+from app.platform.linux.sockets import receive
+
+_H264 = 0x68323634
+_BLOCK = 262144
+_MAX_QUEUED = 8               # access units waiting for the network
+
+
+class Counters:
+    generation: int           # of encoder sessions, over all restarts
+    dropped: int
+
+    def __init__(self):
+        self.generation = 0
+        self.dropped = 0
+
+
+class VideoFeed:
+    fd: int
+    large: bool
+    counters: Counters
+    arrived: Buf
+    config: Buf               # SPS and PPS, put in front of every keyframe
+    last_delta: Buf
+    codec_seen: bool
+    need_key: bool
+    on: bool                  # false: the gateway has no viewer
+    frames: int               # out of the encoder, sent or not
+    sessions: int
+    key_seen: bool
+    want_key: bool            # a frame was dropped: ask for a keyframe
+
+    def __init__(self, fd: int, large: bool, counters: Counters):
+        self.fd = fd
+        self.large = large
+        self.counters = counters
+        self.arrived = Buf()
+        self.config = Buf()
+        self.last_delta = Buf()
+        self.codec_seen = False
+        self.need_key = True
+        self.on = True
+        self.frames = 0
+        self.sessions = 0
+        self.key_seen = False
+        self.want_key = False
+
+    def read(self, link: QuicConnection, replies: list[list[int]]) -> None:
+        """Raises ValueError when the stream ends or is not what was expected."""
+        a = self.arrived
+        for turn in range(16):
+            a.reserve(_BLOCK)
+            got = receive(self.fd, a.data + a.end, _BLOCK)
+            if got < 0:
+                raise ValueError("the video stream ended")
+            if got == 0:
+                break
+            a.end += got
+            while self._next(link, replies):
+                pass
+
+    def _next(self, link: QuicConnection, replies: list[list[int]]) -> bool:
+        a = self.arrived
+        if not self.codec_seen:
+            if a.size() < 4:
+                return False
+            if a.read_number(0, 4) != _H264:
+                raise ValueError("unexpected video codec")
+            a.drop(4)
+            self.codec_seen = True
+        if a.size() < 12:
+            return False
+        first = a.read_number(0, 1)
+        if (first & 128) != 0:                # a new encoder session
+            self.counters.generation += 1
+            self.sessions += 1
+            self.need_key = True
+            self.last_delta.clear()
+            width = a.read_number(4, 4)
+            height = a.read_number(8, 4)
+            a.drop(12)
+            replies.append(video_session_message(self.counters.generation, width, height, self.large))
+            return True
+        size = a.read_number(8, 4)
+        if size > MAX_AU:
+            raise ValueError("video packet too large")
+        if a.size() < 12 + size:
+            return False
+        pts = ((first & 31) << 56) | a.read_number(1, 7)
+        data = a.at() + 12
+        if (first & 64) != 0:                 # configuration
+            self.config.clear()
+            self.config.put(data, size)
+        else:
+            self._unit(link, data, size, (first & 32) != 0, pts)
+        a.drop(12 + size)
+        return True
+
+    def _unit(self, link: QuicConnection, data: int, size: int, key: bool, pts: int) -> None:
+        self.frames += 1
+        if key:
+            self.key_seen = True
+        if not self.on:
+            self.need_key = True
+            return
+        if self.need_key and not key:
+            if self.key_seen:
+                self.counters.dropped += 1
+            return
+        # some encoders repeat the very same delta on a still screen
+        if not key and self.last_delta.size() == size and equal(self.last_delta.at(), data, size):
+            self.counters.dropped += 1
+            return
+        id = -1 if link.queued_streams() >= _MAX_QUEUED else link.open_uni()
+        if id < 0:
+            self.counters.dropped += 1
+            self.need_key = True
+            self.want_key = True
+            return
+        self.need_key = False
+        flags = (AU_FLAG_KEY if key else 0) | (AU_FLAG_LARGE if self.large else 0)
+        link.write(id, au_header(flags, self.counters.generation, pts))
+        if key and self.config.size() > 0:
+            link.write_at(id, self.config.at(), self.config.size())
+        link.write_at(id, data, size)
+        link.finish(id)
+        self.last_delta.clear()
+        if not key:
+            self.last_delta.put(data, size)
+
+    def free(self) -> None:
+        self.arrived.free()
+        self.config.free()
+        self.last_delta.free()

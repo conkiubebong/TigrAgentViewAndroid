@@ -1,0 +1,216 @@
+"""The full session over QUIC: control messages on stream 0, video on one
+stream per access unit, sound in datagrams."""
+
+import mem
+from app.core.protocol.gateway import CAP_AUDIO, CAP_CLIP_ACK, CAP_DEVICE_KEY, CAP_DUAL_STREAM, CAP_ON_DEMAND_VIDEO, ERROR, Framer, INPUT, Message, PING, REQUEST_IDR, RPC, SET_AUDIO, SET_LARGE, SET_SCREEN, SET_TIER, SET_VIDEO, Screen, Tier, WELCOME, framed, heartbeat_message, pong_message, read_screen, read_tier
+from app.platform.linux.process import mono_us, now_ms
+from app.platform.linux.quic.connection import QuicConnection, quic_open
+from app.platform.linux.sockets import Poll
+from app.server.agent.audio import AudioStream
+from app.server.agent.calls import Daemon
+from app.server.agent.control_session import SERVER_NAME
+from app.server.agent.device import Identity
+from app.server.agent.rpc import Calls
+from app.server.agent.screen import ScreenSetting
+from app.server.agent.settings import Settings
+from app.server.agent.trust import Trust
+from app.server.agent.video import VideoStream
+from app.server.agent.video_feed import Counters
+
+_ALPN = "daomai/1"
+_CAPS = CAP_DEVICE_KEY | CAP_AUDIO | CAP_DUAL_STREAM | CAP_CLIP_ACK | CAP_ON_DEMAND_VIDEO
+
+
+class QuicSession:
+    link: QuicConnection
+    control: int
+    trust: Trust
+    calls: Calls
+    apk: str
+    screen: ScreenSetting
+    current: Screen           # the screen settings in force
+    counters: Counters
+    framer: Framer
+    main: list[VideoStream]   # empty until the Welcome
+    large: list[VideoStream]
+    audio: list[AudioStream]
+    heartbeat_ms: int
+    next_beat: int
+    started: int
+
+    def __init__(self, link: QuicConnection, trust: Trust, calls: Calls, apk: str, screen: ScreenSetting, counters: Counters):
+        self.link = link
+        self.control = link.open_bi(10)
+        self.trust = trust
+        self.calls = calls
+        self.apk = apk
+        self.screen = screen
+        self.current = Screen()
+        self.counters = counters
+        self.framer = Framer()
+        self.main = []
+        self.large = []
+        self.audio = []
+        self.heartbeat_ms = 10000
+        self.started = now_ms()
+        self.next_beat = self.started
+
+    def send(self, message: list[int]) -> None:
+        self.link.write(self.control, framed(message))
+
+    def _welcome(self, message: Message) -> None:
+        self.trust.confirm(self.link.fingerprint())
+        key = message.body.text(3)
+        if key != "":
+            self.trust.save_device_key(key)
+        tier = read_tier(message.body.blob(1)) if message.body.has(1) else Tier(264, 50000, 5)
+        self.heartbeat_ms = max(message.body.number(2), 2) * 1000
+        # the screen first: the encoder then starts at the size the web asked for
+        self.current = read_screen(message.body.blob(4)) if message.body.has(4) else self.screen.load()
+        self.screen.apply(self.current)
+        self.main.append(VideoStream(self.apk, False, tier, self.screen, self.counters))
+        print("connected to the gateway over QUIC")
+
+    def _set_large(self, message: Message) -> None:
+        if not message.body.flag(1):
+            for stream in self.large:
+                stream.stop()
+            self.large = []
+        elif len(self.large) > 0:
+            if message.body.has(2):
+                self.large[0].set_tier(read_tier(message.body.blob(2)))
+        else:
+            own = self.main[0].tier
+            tier = read_tier(message.body.blob(2)) if message.body.has(2) else Tier(own.max_size, own.bit_rate, own.max_fps)
+            self.large.append(VideoStream(self.apk, True, tier, self.screen, self.counters))
+
+    def _set_screen(self, screen: Screen) -> None:
+        old = self.current
+        if screen.on == old.on and screen.width == old.width and screen.height == old.height and screen.dpi == old.dpi:
+            return
+        self.current = screen
+        self.screen.apply(screen)
+        self.main[0].display_changed()
+        for stream in self.large:
+            stream.display_changed()
+
+    def _set_audio(self, on: bool) -> None:
+        if on and len(self.audio) == 0:
+            self.audio.append(AudioStream(self.apk))
+        elif not on:
+            for sound in self.audio:
+                sound.free()
+            self.audio = []
+
+    def _handle(self, message: Message) -> None:
+        kind = message.kind
+        body = message.body
+        if kind == ERROR:
+            raise RuntimeError("gateway refused: " + body.text(2))
+        if len(self.main) == 0:
+            if kind != WELCOME:
+                raise RuntimeError("expected Welcome, got payload " + str(kind))
+            self._welcome(message)
+            return
+        main = self.main[0]
+        if kind == INPUT:
+            main.input(body.blob(1))
+        elif kind == PING:
+            main.ping(body.number(1))
+        elif kind == SET_TIER:
+            main.set_tier(read_tier(message.raw))
+        elif kind == REQUEST_IDR:
+            if not body.flag(1):
+                main.request_idr()
+            else:
+                for stream in self.large:
+                    stream.request_idr()
+        elif kind == SET_VIDEO:
+            main.set_on(body.flag(1))
+        elif kind == SET_LARGE:
+            self._set_large(message)
+        elif kind == SET_AUDIO:
+            self._set_audio(body.flag(1))
+        elif kind == SET_SCREEN:
+            self._set_screen(read_screen(message.raw))
+        elif kind == RPC:
+            self.calls.start(message.request_id, body.text(1), body.text(2))
+
+    def _beat(self, now: int) -> None:
+        if len(self.main) == 0:
+            if now - self.started > 10000:
+                raise RuntimeError("no Welcome from the gateway")
+        elif now >= self.next_beat:
+            self.next_beat = now + self.heartbeat_ms
+            main = self.main[0]
+            self.send(heartbeat_message(now - self.started, main.restarts, main.running() and main.on,
+                                        self.counters.dropped, main.stalled))
+
+    def turn(self, poll: Poll) -> None:
+        """One pass of the loop; raises RuntimeError when the session is over."""
+        poll.clear()
+        self.link.watch(poll)
+        self.calls.watch(poll)
+        for stream in self.main:
+            stream.watch(poll)
+        for stream in self.large:
+            stream.watch(poll)
+        for sound in self.audio:
+            sound.watch(poll)
+        busy = len(self.calls.running) > 0 or len(self.main) == 0
+        poll.wait(self.link.wait_ms(20 if busy else 100))
+        self.link.run()
+        self.framer.feed(self.link.read(self.control))
+        while True:
+            there, data = self.framer.next()
+            if not there:
+                break
+            self._handle(Message(data))
+        replies: list[list[int]] = []
+        pongs: list[int] = []
+        for stream in self.main:
+            stream.step(self.link, replies, pongs)
+        for stream in self.large:
+            stream.step(self.link, replies, pongs)
+        for sound in self.audio:
+            sound.step(self.link)
+        self.calls.step()
+        for reply in self.calls.take():
+            replies.append(reply)
+        for id in pongs:
+            replies.append(pong_message(id, mono_us()))
+        for reply in replies:
+            self.send(reply)
+        self._beat(now_ms())
+        self.link.run()
+        if self.link.error() != "":
+            raise RuntimeError(self.link.error())
+
+    def stop(self) -> None:
+        for stream in self.main:
+            stream.stop()
+        for stream in self.large:
+            stream.stop()
+        for sound in self.audio:
+            sound.free()
+        self.main = []
+        self.large = []
+        self.audio = []
+
+
+def quic_session(settings: Settings, identity: Identity, trust: Trust, daemon: Daemon, counters: Counters) -> None:
+    """Runs until the connection ends; raises RuntimeError with the reason."""
+    link = quic_open(settings.host, settings.port, SERVER_NAME, _ALPN, trust.pin, True)
+    calls = Calls(daemon)
+    screen = ScreenSetting(settings.state + "_screen")
+    session = QuicSession(link, trust, calls, settings.jar, screen, counters)
+    poll = Poll()
+    try:
+        session.send(identity.hello(trust.device_key(), _CAPS))
+        while True:
+            session.turn(poll)
+    finally:
+        session.stop()
+        calls.close()
+        link.close(0, "bye")
+        mem.free(poll.entries)

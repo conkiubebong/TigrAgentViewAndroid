@@ -1,0 +1,129 @@
+"""The phone's sound while somebody listens: an audio-only server, one Opus
+packet per QUIC datagram."""
+
+from app.core.protocol.gateway import AU_FLAG_AUDIO, MAX_AU, au_header
+from app.platform.linux.memory import Buf
+from app.platform.linux.process import now_ms
+from app.platform.linux.quic.connection import QuicConnection
+from app.platform.linux.sockets import Poll, receive
+from app.server.agent.scrcpy import ServerRun
+
+_OPUS = 0x6f707573
+_RETRY_MS = 5000
+
+
+def _duration_us(data: list[int]) -> int:
+    """Sound in one Opus packet (RFC 6716 3.1)."""
+    if len(data) == 0:
+        return 0
+    config = data[0] >> 3
+    if config <= 11:
+        frame = [10000, 20000, 40000, 60000][config % 4]
+    elif config <= 15:
+        frame = [10000, 20000][config % 2]
+    else:
+        frame = [2500, 5000, 10000, 20000][config % 4]
+    kind = data[0] & 3
+    if kind == 0:
+        return frame
+    if kind < 3:
+        return frame * 2
+    return frame * ((data[1] & 63) if len(data) > 1 else 1)
+
+
+class AudioStream:
+    apk: str
+    server: list[ServerRun]
+    arrived: Buf
+    codec_seen: bool
+    anchor: int               # -1: no timestamp yet
+    counted: int              # microseconds of sound since the anchor
+    start_at: int
+    sent: int                 # packets handed to the connection
+
+    def __init__(self, apk: str):
+        self.apk = apk
+        self.server = []
+        self.arrived = Buf()
+        self.codec_seen = False
+        self.anchor = -1
+        self.counted = 0
+        self.start_at = 0
+        self.sent = 0
+
+    def stop(self) -> None:
+        for server in self.server:
+            server.stop()
+        self.server = []
+        self.arrived.clear()
+        self.codec_seen = False
+        self.anchor = -1
+
+    def watch(self, poll: Poll) -> None:
+        for server in self.server:
+            server.watch(poll)
+            for fd in server.sockets:
+                poll.add(fd)
+
+    def step(self, link: QuicConnection) -> None:
+        try:
+            if len(self.server) == 0:
+                if now_ms() >= self.start_at:
+                    options: list[str] = ["video=false", "audio=true", "control=false", "audio_codec=opus", "audio_bit_rate=64000"]
+                    self.server.append(ServerRun(self.apk, options, 1))
+            elif self.server[0].connected():
+                self._read(link)
+        except ValueError as problem:
+            print("audio: " + str(problem))
+            self.stop()
+            self.start_at = now_ms() + _RETRY_MS
+
+    def _read(self, link: QuicConnection) -> None:
+        a = self.arrived
+        for turn in range(64):
+            a.reserve(16384)
+            got = receive(self.server[0].sockets[0], a.data + a.end, 16384)
+            if got < 0:
+                raise ValueError("the audio stream ended")
+            if got == 0:
+                break
+            a.end += got
+            while self._next(link):
+                pass
+
+    def _next(self, link: QuicConnection) -> bool:
+        a = self.arrived
+        if not self.codec_seen:
+            if a.size() < 4:
+                return False
+            if a.read_number(0, 4) != _OPUS:
+                raise ValueError("audio capture not available on this phone")
+            a.drop(4)
+            self.codec_seen = True
+        if a.size() < 12:
+            return False
+        size = a.read_number(8, 4)
+        if size > MAX_AU:
+            raise ValueError("audio packet too large")
+        if a.size() < 12 + size:
+            return False
+        first = a.read_number(0, 1)
+        real = ((first & 31) << 56) | a.read_number(1, 7)
+        a.drop(12)
+        data = a.take(size)
+        if (first & 64) != 0:                 # OpusHead: not needed
+            return True
+        # the capture stamps jitter, so count the sound itself and re-anchor on a gap
+        if self.anchor < 0 or abs(real - (self.anchor + self.counted)) >= 100000:
+            self.anchor = real
+            self.counted = 0
+        packet = au_header(AU_FLAG_AUDIO, 0, self.anchor + self.counted)
+        self.counted += _duration_us(data)
+        packet.extend(data)
+        if link.send_datagram(packet):
+            self.sent += 1
+        return True
+
+    def free(self) -> None:
+        self.stop()
+        self.arrived.free()

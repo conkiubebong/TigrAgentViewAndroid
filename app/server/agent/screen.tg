@@ -1,0 +1,70 @@
+"""`wm size` / `wm density` chosen in the web. Kept on the phone, so a restart
+comes up the same; `on` false leaves the screen as it is."""
+
+from app.core.protocol.gateway import Screen
+from app.platform.linux.files import read_text, write_file
+from app.platform.linux.memory import utf8
+from app.platform.linux.run import run
+from app.server.agent.device import number_or
+
+
+def valid(c: Screen) -> bool:
+    return not c.on or (240 <= c.width <= 8192 and 240 <= c.height <= 8192 and 72 <= c.dpi <= 1280)
+
+
+def _labelled(text: str, wanted: str) -> str:
+    """The value of the `wanted: value` line, or ""."""
+    for line in text.split("\n"):
+        colon = line.find(":")
+        if colon > 0 and line[0:colon].strip() == wanted:
+            return line[colon + 1:len(line)].strip()
+    return ""
+
+
+class ScreenSetting:
+    path: str                 # "on width height dpi"
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def load(self) -> Screen:
+        parts = read_text(self.path).strip().split(" ")
+        if len(parts) >= 4:
+            c = Screen(parts[0] == "1", number_or(parts[1], 0), number_or(parts[2], 0), number_or(parts[3], 0))
+            if valid(c):
+                return c
+        return Screen()
+
+    def _save(self, c: Screen) -> None:
+        text = ("1" if c.on else "0") + " " + str(c.width) + " " + str(c.height) + " " + str(c.dpi) + "\n"
+        write_file(self.path, utf8(text), 420)
+
+    def _effective(self) -> tuple[str, str]:
+        """(size as WxH, density); an override wins over the panel's own."""
+        sizes = run("/system/bin/wm", ["size"])
+        size = _labelled(sizes, "Override size")
+        if size == "":
+            size = _labelled(sizes, "Physical size")
+        densities = run("/system/bin/wm", ["density"])
+        density = _labelled(densities, "Override density")
+        if density == "":
+            density = _labelled(densities, "Physical density")
+        return (size, density)
+
+    def apply(self, c: Screen) -> None:
+        if not valid(c):
+            print("screen settings out of range, ignored")
+            return
+        self._save(c)
+        if c.on:
+            run("/system/bin/wm", ["size", str(c.width) + "x" + str(c.height)])
+            run("/system/bin/wm", ["density", str(c.dpi)])
+
+    def ensure(self) -> None:
+        """Before a stream starts: set the saved size again if it drifted."""
+        c = self.load()
+        if not c.on:
+            return
+        size, density = self._effective()
+        if size != str(c.width) + "x" + str(c.height) or density != str(c.dpi):
+            self.apply(c)

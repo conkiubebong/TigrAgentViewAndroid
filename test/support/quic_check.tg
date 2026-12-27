@@ -6,10 +6,24 @@ from app.core.protocol.gateway import CAP_DEVICE_KEY, Framer, Hello, Message, fr
 from app.platform.linux.process import now_ms
 from app.platform.linux.quic.connection import quic_open
 from app.platform.linux.sockets import Poll
+from app.server.agent.audio import AudioStream
 
 
 def main() -> None:
-    args = sys.argv[len(sys.argv) - 2:len(sys.argv)]      # linux omits argv[0]
+    args = sys.argv[len(sys.argv) - 3:len(sys.argv)]      # port, token, APK
+    # many handshakes first: a stall shows only now and then
+    slowest = 0
+    failed = 0
+    for attempt in range(25):
+        began = now_ms()
+        try:
+            probe = quic_open("127.0.0.1", int(args[0]), "daomai-gateway", "daomai/1", [], True)
+            probe.close(0, "probe")
+        except RuntimeError as problem:
+            failed += 1
+            print("attempt " + str(attempt) + ": " + str(problem))
+        slowest = max(slowest, now_ms() - began)
+    print("25 handshakes, failed " + str(failed) + ", slowest " + str(slowest) + " ms")
     started = now_ms()
     try:
         link = quic_open("127.0.0.1", int(args[0]), "daomai-gateway", "daomai/1", [], True)
@@ -38,8 +52,21 @@ def main() -> None:
         poll.clear()
         link.watch(poll)
         poll.wait(link.wait_ms(100))
+    # the phone's sound, from the server in the APK, as datagrams on this connection
+    audio = AudioStream(args[2])
+    end = now_ms() + 6000
+    while link.error() == "" and now_ms() < end:
+        link.run()
+        poll.clear()
+        link.watch(poll)
+        audio.watch(poll)
+        poll.wait(link.wait_ms(20))
+        audio.step(link)
+    print("audio packets sent " + str(audio.sent))
+    heard = audio.sent
+    audio.free()
     print("state: " + (link.error() if link.error() != "" else "alive after 12 s"))
-    ok = welcomed and link.error() == ""
+    ok = welcomed and link.error() == "" and failed == 0 and heard > 100
     link.close(0, "bye")
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)

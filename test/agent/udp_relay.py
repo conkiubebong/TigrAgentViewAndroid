@@ -20,6 +20,7 @@ while True:
     select.register(udp, selectors.EVENT_READ)
     pending = b""
     alive = True
+    uploaded = shown = 0
     while alive:
         for key, _ in select.select(1):
             try:
@@ -35,9 +36,13 @@ while True:
                 while len(pending) >= 2 and len(pending) >= 2 + struct.unpack(">H", pending[:2])[0]:
                     size = struct.unpack(">H", pending[:2])[0]
                     udp.send(pending[2 : 2 + size])
+                    uploaded += size
                     pending = pending[2 + size :]
             except ConnectionError:
                 if key.fileobj is tcp:
                     alive = False
+        if uploaded != shown:
+            print("uploaded", uploaded, flush=True)
+            shown = uploaded
     tcp.close()
     udp.close()

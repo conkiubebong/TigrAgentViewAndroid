@@ -22,18 +22,19 @@ $run = "mkdir -p /tmp/tigr-quic-test && rm -rf /tmp/tigr-quic-test/* && cd $Gate
 $gateway = Start-Process wsl -ArgumentList "-d $Distro -e bash -lc `"$run`"" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\gateway.log"
 $relayPc = Start-Process wsl -ArgumentList "-d $Distro -e python3 $inWsl/test/agent/udp_relay.py $RelayPort $QuicPort" -PassThru -WindowStyle Hidden
 $status = 1
+& $adb -s $Serial push "$work\daomai.apk" "$remote/daomai.apk" | Out-Null
 try {
     Start-Sleep 4
     & $adb -s $Serial reverse "tcp:$RelayPort" "tcp:$RelayPort" | Out-Null
     $relayPhone = Start-Process $adb -ArgumentList "-s $Serial shell $remote/udp_relay $RelayPort" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\relay.log"
     Start-Sleep 2
-    & $adb -s $Serial shell "timeout 60 $remote/quic_check $RelayPort $secret"
+    & $adb -s $Serial shell "timeout 180 $remote/quic_check $RelayPort $secret $remote/daomai.apk"
     $status = $LASTEXITCODE
 }
 finally {
     & $adb -s $Serial shell "pkill -f $remote/udp_relay" | Out-Null
     & $adb -s $Serial reverse --remove "tcp:$RelayPort" | Out-Null
-    wsl -d $Distro -e bash -lc "pkill -f 'daomai-gateway --quic-port $QuicPort'; pkill -f 'udp_relay.py $RelayPort'"
+    wsl -d $Distro -e bash -lc "pkill -f 'daomai-[g]ateway --quic-port $QuicPort'; pkill -f 'udp_[r]elay.py $RelayPort'"
 }
 Select-String -Path "$work\gateway.log" -Pattern 'WARN|ONLINE|OFFLINE' | Where-Object { $_.Line -notmatch 'SRVMEM' } | Select-Object -Last 6 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(220, $_.Line.Length)) }
 exit $status

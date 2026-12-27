@@ -1,0 +1,77 @@
+"""One run of the video server from the APK: it connects back to an abstract
+socket the agent listens on, once per stream asked for."""
+
+from app.platform.linux.crypto import hex_text
+from app.platform.linux.fd import close
+from app.platform.linux.files import random_bytes, read_text, unlink
+from app.platform.linux.process import Child, now_ms, spawn
+from app.platform.linux.sockets import Poll, abstract_listen, accept
+from app.server.agent.device import resolve_apk
+
+_CONNECT_MS = 20000
+
+
+class ServerRun:
+    child: Child
+    listener: int
+    sockets: list[int]        # in the order the server connects
+    wanted: int
+    deadline: int
+    name: str
+    log: str                  # what the server printed
+
+    def __init__(self, apk_spec: str, options: list[str], wanted: int):
+        """Raises ValueError when the server cannot be started."""
+        apk = resolve_apk(apk_spec)
+        if apk == "":
+            raise ValueError("the APK with the video server is not installed")
+        bytes = random_bytes(4)
+        bytes[0] &= 127
+        self.name = hex_text(bytes)
+        self.listener = abstract_listen("scrcpy_" + self.name)
+        if self.listener < 0:
+            raise ValueError("cannot listen for the video server")
+        args: list[str] = ["/", "com.genymobile.scrcpy.Server", "4.1-daomai", "scid=" + self.name,
+                           "tunnel_forward=false", "cleanup=false", "send_device_meta=false",
+                           "send_dummy_byte=false", "log_level=info"]
+        for option in options:
+            args.append(option)
+        self.log = "/data/local/tmp/.daomai_server_" + str(wanted) + ".log"
+        unlink(self.log)
+        self.child = spawn("/system/bin/app_process", args, ["CLASSPATH=" + apk], False, self.log)
+        self.sockets = []
+        self.wanted = wanted
+        self.deadline = now_ms() + _CONNECT_MS
+
+    def watch(self, poll: Poll) -> None:
+        if len(self.sockets) < self.wanted:
+            poll.add(self.listener)
+
+    def connected(self) -> bool:
+        """Accepts what has arrived; raises ValueError on a timeout or an exit."""
+        while len(self.sockets) < self.wanted:
+            fd = accept(self.listener)
+            if fd < 0:
+                break
+            self.sockets.append(fd)
+        if len(self.sockets) == self.wanted:
+            close(self.listener)
+            self.listener = -1
+            return True
+        if self.child.poll():
+            raise ValueError("the video server exited: " + self.last_words())
+        if now_ms() > self.deadline:
+            raise ValueError("timeout waiting for the video server")
+        return False
+
+    def last_words(self) -> str:
+        text = read_text(self.log).strip()
+        return "status " + str(self.child.status) + " " + text[max(0, len(text) - 600):len(text)]
+
+    def stop(self) -> None:
+        self.child.close()
+        close(self.listener)
+        self.listener = -1
+        for fd in self.sockets:
+            close(fd)
+        self.sockets = []

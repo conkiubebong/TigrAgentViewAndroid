@@ -1,0 +1,109 @@
+"""The control socket of a video server: input and settings out, clipboard
+messages back."""
+
+from app.core.protocol.gateway import clipboard_message
+from app.core.protocol.wire import bytes_text
+from app.platform.linux.memory import Buf
+from app.platform.linux.sockets import Poll, receive, send
+
+_BLOCK = 16384
+
+
+def _is_move(message: list[int]) -> bool:
+    """A pointer move: the only input that may be replaced under pressure."""
+    return len(message) >= 10 and message[0] == 2 and message[1] == 2
+
+
+def _same_pointer(a: list[int], b: list[int]) -> bool:
+    for i in range(2, 10):
+        if a[i] != b[i]:
+            return False
+    return True
+
+
+class ControlQueue:
+    fd: int
+    waiting: list[list[int]]  # whole messages not yet started
+    out: Buf                  # the message being written
+    arrived: Buf
+
+    def __init__(self, fd: int):
+        self.fd = fd
+        self.waiting = []
+        self.out = Buf()
+        self.arrived = Buf()
+
+    def push(self, message: list[int]) -> None:
+        if _is_move(message) and len(self.waiting) > 0:
+            last = self.waiting[len(self.waiting) - 1]
+            if _is_move(last) and _same_pointer(last, message):
+                self.waiting[len(self.waiting) - 1] = message
+                return
+        if len(self.waiting) < 1024 or not _is_move(message):
+            self.waiting.append(message)
+
+    def idle(self) -> bool:
+        """Everything queued has reached the server's socket."""
+        return len(self.waiting) == 0 and self.out.size() == 0
+
+    def flush(self) -> None:
+        """Raises ValueError when the socket is broken."""
+        while True:
+            if self.out.size() == 0:
+                if len(self.waiting) == 0:
+                    return
+                self.out.values(self.waiting.pop(0))
+            sent = send(self.fd, self.out.at(), self.out.size())
+            if sent < 0:
+                raise ValueError("control socket write failed")
+            if sent == 0:
+                return
+            self.out.drop(sent)
+
+    def watch(self, poll: Poll) -> None:
+        poll.add(self.fd, not self.idle())
+
+    def read(self, replies: list[list[int]]) -> None:
+        """Appends the gateway envelopes for what the device reported."""
+        a = self.arrived
+        for turn in range(16):
+            a.reserve(_BLOCK)
+            got = receive(self.fd, a.data + a.end, _BLOCK)
+            if got <= 0:
+                break
+            a.end += got
+        while a.size() > 0:
+            kind = a.read_number(0, 1)
+            if kind == 0:             # clipboard: u32 length, UTF-8
+                if a.size() < 5:
+                    return
+                size = a.read_number(1, 4)
+                if size > 1048576:
+                    raise ValueError("clipboard too large")
+                if a.size() < 5 + size:
+                    return
+                a.drop(5)
+                data = a.take(size)
+                try:
+                    replies.append(clipboard_message(bytes_text(data), 0))
+                except ValueError:
+                    pass
+            elif kind == 1:           # ACK_CLIPBOARD: i64 sequence
+                if a.size() < 9:
+                    return
+                sequence = a.read_number(2, 7) | ((a.read_number(1, 1) & 127) << 56)
+                a.drop(9)
+                replies.append(clipboard_message("", sequence))
+            elif kind == 2:           # UHID output
+                if a.size() < 5:
+                    return
+                size = a.read_number(3, 2)
+                if a.size() < 5 + size:
+                    return
+                a.drop(5 + size)
+            else:
+                raise ValueError("unknown device message " + str(kind))
+
+    def free(self) -> None:
+        self.out.free()
+        self.arrived.free()

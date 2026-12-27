@@ -1,0 +1,287 @@
+"""Keeps one encoder running: starts the server, restarts it when it dies,
+applies tier changes, asks for keyframes and watches for a stuck stream."""
+
+from app.core.protocol.gateway import Tier
+from app.platform.linux.files import read_text
+from app.platform.linux.memory import Buf
+from app.platform.linux.process import now_ms
+from app.platform.linux.quic.connection import QuicConnection
+from app.platform.linux.run import run
+from app.platform.linux.sockets import Poll
+from app.server.agent.control_queue import ControlQueue
+from app.server.agent.scrcpy import ServerRun
+from app.server.agent.screen import ScreenSetting
+from app.server.agent.video_feed import Counters, VideoFeed
+
+_RESET_VIDEO = 17
+_CHANGE_SETTINGS = 100
+_SYNC_FRAME = 101
+_SET_BITRATE = 102
+
+_IDR_INTERVAL_MS = 500
+_SYNC_TIMEOUT_MS = 1500       # keyframe request ignored while frames keep coming
+_SYNC_STATIC_MS = 2500        # ... or on a still screen
+_STALL_MS = 5000              # a new encoder session must bring a frame
+_STALL_RESET_MS = 3000
+_DEBOUNCE_MS = 2000           # before lowering quality
+
+_CODEC = "video_codec_options=profile:int=1,level:int=32768,i-frame-interval:int=2,repeat-previous-frame-after:long=1000000,color-standard:int=1,color-transfer:int=3,color-range:int=2,bitrate-mode:int=2"
+
+
+def _number_bytes(value: int, count: int) -> list[int]:
+    out: list[int] = []
+    for i in range(count - 1, -1, -1):
+        out.append((value >> (i * 8)) & 255)
+    return out
+
+
+class VideoStream:
+    apk: str
+    large: bool
+    tier: Tier
+    screen: ScreenSetting
+    counters: Counters
+    server: list[ServerRun]        # empty while waiting to restart
+    feed: list[VideoFeed]
+    control: list[ControlQueue]
+    pings: list[int]
+    restarts: int
+    failures: int
+    start_at: int
+    on: bool
+    stalled: bool
+    last_idr: int
+    sync_since: int                # 0: no keyframe request is waiting
+    sync_frames: int
+    armed_at: int                  # 0: the stall watchdog is off
+    armed_frames: int
+    seen_sessions: int
+    reset_at: int
+    later: list[Tier]              # a quality cut waiting out the debounce
+    later_at: int
+
+    def __init__(self, apk: str, large: bool, tier: Tier, screen: ScreenSetting, counters: Counters):
+        self.apk = apk
+        self.large = large
+        self.tier = tier
+        self.screen = screen
+        self.counters = counters
+        self.server = []
+        self.feed = []
+        self.control = []
+        self.pings = []
+        self.restarts = 0
+        self.failures = 0
+        self.start_at = 0
+        self.on = True
+        self.stalled = False
+        self.last_idr = 0
+        self.sync_since = 0
+        self.sync_frames = 0
+        self.armed_at = 0
+        self.armed_frames = 0
+        self.seen_sessions = 0
+        self.reset_at = 0
+        self.later = []
+        self.later_at = 0
+
+    def running(self) -> bool:
+        return len(self.feed) > 0
+
+    # ── life cycle ──────────────────────────────────────────────────────
+
+    def _start(self) -> None:
+        self.screen.ensure()
+        # leftovers of old automation would fight the session
+        for pattern in ["[i]nput swipe", "[i]nput tap", "[i]nput roll", "[c]ommands.monkey"]:
+            run("/system/bin/pkill", ["-f", pattern])
+        codec = _CODEC
+        extra = read_text("/data/local/tmp/daomai_codec_extra").strip()
+        if extra != "":
+            codec += "," + extra
+        options: list[str] = ["audio=false", "control=true",
+                              "clipboard_autosync=" + ("false" if self.large else "true"), codec,
+                              "daomai_large=" + ("true" if self.large else "false"),
+                              "max_size=" + str(self.tier.max_size),
+                              "video_bit_rate=" + str(self.tier.bit_rate),
+                              "max_fps=" + str(self.tier.max_fps)]
+        self.server.append(ServerRun(self.apk, options, 2))
+
+    def stop(self) -> None:
+        for server in self.server:
+            server.stop()
+        for feed in self.feed:
+            feed.free()
+        for control in self.control:
+            control.free()
+        self.server = []
+        self.feed = []
+        self.control = []
+        self.later = []
+
+    def _fail(self, why: str) -> None:
+        print(("large " if self.large else "") + "stream: " + why)
+        self.stop()
+        self.failures += 1
+        self.restarts += 1
+        self.stalled = False
+        self.start_at = now_ms() + min(1 << min(self.failures, 4), 15) * 1000
+
+    # ── requests ────────────────────────────────────────────────────────
+
+    def input(self, data: list[int]) -> None:
+        if len(self.control) > 0:
+            self.control[0].push(data)
+
+    def ping(self, id: int) -> None:
+        self.pings.append(id)
+
+    def set_on(self, on: bool) -> None:
+        self.on = on
+        if on:
+            self.last_idr = 0
+            self.request_idr()
+
+    def display_changed(self) -> None:
+        if self.running():
+            self.armed_at = now_ms()
+            self.armed_frames = self.feed[0].frames
+            self.reset_at = 0
+
+    def request_idr(self) -> None:
+        now = now_ms()
+        if not self.running() or now - self.last_idr < _IDR_INTERVAL_MS:
+            return
+        self.last_idr = now
+        feed = self.feed[0]
+        if feed.key_seen:
+            feed.key_seen = False
+            self.sync_since = 0
+        produced = feed.frames - self.sync_frames
+        kind = _SYNC_FRAME
+        if self.sync_since == 0:
+            self.sync_since = now
+            self.sync_frames = feed.frames
+        elif now - self.sync_since >= _SYNC_TIMEOUT_MS and (produced >= 3 or now - self.sync_since >= _SYNC_STATIC_MS):
+            print("the encoder ignored the sync-frame request: resetting it")
+            self.sync_since = 0
+            kind = _RESET_VIDEO
+        self.control[0].push([kind])
+
+    def _merge(self, t: Tier) -> None:
+        if t.max_size > 0:
+            self.tier.max_size = t.max_size
+        if t.bit_rate > 0:
+            self.tier.bit_rate = t.bit_rate
+        if t.max_fps > 0:
+            self.tier.max_fps = t.max_fps
+
+    def _apply(self, t: Tier) -> None:
+        size = self.tier.max_size
+        rate = self.tier.bit_rate
+        fps = self.tier.max_fps
+        self._merge(t)
+        if t.preserve_size and 0 < t.max_size < size:
+            self.tier.max_size = size
+        same_shape = self.tier.max_size == size and self.tier.max_fps == fps
+        if (same_shape and self.tier.bit_rate == rate) or not self.running():
+            return
+        if t.soft_bitrate and same_shape:
+            message = [_SET_BITRATE]
+            message.extend(_number_bytes(self.tier.bit_rate, 4))
+        else:
+            message = [_CHANGE_SETTINGS]
+            message.extend(_number_bytes(min(self.tier.max_size, 65535), 2))
+            message.extend(_number_bytes(self.tier.bit_rate, 4))
+            message.extend(_number_bytes(min(self.tier.max_fps, 65535), 2))
+        self.control[0].push(message)
+
+    def set_tier(self, t: Tier) -> None:
+        if not self.running():
+            self._merge(t)
+            return
+        lowering = (t.preserve_size and t.max_size <= self.tier.max_size
+                    and (0 < t.max_fps < self.tier.max_fps or 0 < t.bit_rate < self.tier.bit_rate))
+        self.later = []
+        if lowering:
+            self.later.append(t)
+            self.later_at = now_ms() + _DEBOUNCE_MS
+        else:
+            self._apply(t)
+
+    # ── the loop ────────────────────────────────────────────────────────
+
+    def watch(self, poll: Poll) -> None:
+        if self.running():
+            poll.add(self.feed[0].fd)
+            self.control[0].watch(poll)
+        else:
+            for server in self.server:
+                server.watch(poll)
+
+    def step(self, link: QuicConnection, replies: list[list[int]], pong: list[int]) -> None:
+        """One turn: `replies` gets envelopes to send, `pong` the ids of pings
+        whose input has reached the server."""
+        now = now_ms()
+        try:
+            if len(self.server) == 0:
+                if now >= self.start_at:
+                    self._start()
+            elif not self.running():
+                server = self.server[0]
+                if server.connected():
+                    self.feed.append(VideoFeed(server.sockets[0], self.large, self.counters))
+                    self.feed[0].on = self.on
+                    self.control.append(ControlQueue(server.sockets[1]))
+                    self.armed_at = now
+                    self.armed_frames = 0
+                    self.seen_sessions = 0
+                    self.reset_at = 0
+                    self.sync_since = 0
+                    print("stream connected " + server.name)
+            else:
+                self._run(link, replies, now)
+        except ValueError as problem:
+            self._fail(str(problem))
+        if len(self.pings) > 0 and (not self.running() or self.control[0].idle()):
+            for id in self.pings:
+                pong.append(id)
+            self.pings = []
+
+    def _run(self, link: QuicConnection, replies: list[list[int]], now: int) -> None:
+        feed = self.feed[0]
+        control = self.control[0]
+        feed.on = self.on
+        control.flush()
+        control.read(replies)
+        feed.read(link, replies)
+        if feed.frames > 0:
+            self.failures = 0
+        if feed.want_key:
+            feed.want_key = False
+            self.request_idr()
+        if len(self.later) > 0 and now >= self.later_at:
+            self._apply(self.later.pop(0))
+        if self.server[0].child.poll():
+            raise ValueError("the video server exited: " + self.server[0].last_words())
+        self._watchdog(feed, now)
+        control.flush()
+
+    def _watchdog(self, feed: VideoFeed, now: int) -> None:
+        if feed.sessions != self.seen_sessions:
+            self.seen_sessions = feed.sessions
+            if self.armed_at == 0:
+                self.armed_at = now
+                self.armed_frames = feed.frames
+                self.reset_at = 0
+        if self.armed_at == 0 or feed.frames > self.armed_frames:
+            self.armed_at = 0
+            self.reset_at = 0
+            self.stalled = False
+        elif now - self.armed_at >= _STALL_MS:
+            self.stalled = True
+            if self.reset_at == 0:
+                self.control[0].push([_RESET_VIDEO])
+                self.reset_at = now
+            elif now - self.reset_at >= _STALL_RESET_MS:
+                raise ValueError("no video after an encoder reset")
