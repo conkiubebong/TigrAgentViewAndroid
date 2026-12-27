@@ -1,0 +1,51 @@
+"""Start-up and the reconnect loop."""
+
+import time
+from app.core.agent.file_policy import PRIVATE_DIR
+from app.platform.linux.files import random_bytes
+from app.platform.linux.process import ignore_signals, now_ms
+from app.platform.linux.sockets import abstract_listen
+from app.server.agent.calls import Daemon
+from app.server.agent.control_session import control_session
+from app.server.agent.device import VERSION, Identity
+from app.server.agent.settings import parse_settings
+from app.server.agent.trust import Trust
+
+
+def _jitter(limit_ms: int) -> int:
+    value = 0
+    for byte in random_bytes(4):
+        value = (value << 8) | byte
+    return value % (limit_ms + 1)
+
+
+def agent_main(args: list[str]) -> int:
+    try:
+        settings = parse_settings(args)
+    except ValueError as problem:
+        print(str(problem))
+        return 2
+    ignore_signals()
+    # one agent per phone; the kernel releases the name when the holder dies
+    lock = "daomai_agent" if settings.state == PRIVATE_DIR else "daomai_agent:" + settings.state
+    if abstract_listen(lock) < 0:
+        print("another agent is running")
+        time.sleep(30.0)
+        return 0
+    identity = Identity(settings)
+    trust = Trust(settings.pin, settings.state)
+    daemon = Daemon(settings.jar)
+    print("daomai agent " + VERSION + " for " + identity.device_id)
+    backoff = 500
+    while True:
+        started = now_ms()
+        try:
+            control_session(settings, identity, trust, daemon)
+        except RuntimeError as problem:
+            print("session ended: " + str(problem))
+        except ValueError as problem:
+            print("bad data from the gateway: " + str(problem))
+        if now_ms() - started > 30000:
+            backoff = 500
+        time.sleep(float(_jitter(backoff)) / 1000.0)
+        backoff = min(backoff * 2, 10000)

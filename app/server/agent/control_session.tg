@@ -1,0 +1,93 @@
+"""The control-only session over TLS/TCP: Hello, heartbeats, ping and RPC.
+No video is sent on it."""
+
+import mem
+from app.core.protocol.gateway import CAP_DEVICE_KEY, ERROR, Framer, Message, PING, RPC, WELCOME, framed, heartbeat_message, pong_message
+from app.platform.linux.process import mono_us, now_ms
+from app.platform.linux.sockets import Poll
+from app.platform.linux.tls_link import TlsLink, tls_open
+from app.server.agent.calls import Daemon
+from app.server.agent.device import Identity
+from app.server.agent.rpc import Calls
+from app.server.agent.settings import Settings
+from app.server.agent.trust import Trust
+
+SERVER_NAME = "daomai-gateway"
+_ALPN = "daomai-control/1"
+_HEARTBEAT_MS = 10000
+
+
+class ControlSession:
+    link: TlsLink
+    trust: Trust
+    calls: Calls
+    framer: Framer
+    welcomed: bool
+    started: int
+    next_beat: int
+
+    def __init__(self, link: TlsLink, trust: Trust, calls: Calls):
+        self.link = link
+        self.trust = trust
+        self.calls = calls
+        self.framer = Framer()
+        self.welcomed = False
+        self.started = now_ms()
+        self.next_beat = self.started
+
+    def _handle(self, message: Message) -> None:
+        kind = message.kind
+        if kind == ERROR:
+            raise RuntimeError("gateway refused: " + message.body.text(2))
+        if not self.welcomed:
+            if kind != WELCOME:
+                raise RuntimeError("expected Welcome, got payload " + str(kind))
+            self.welcomed = True
+            self.trust.confirm(self.link.fingerprint())
+            key = message.body.text(3)
+            if key != "":
+                self.trust.save_device_key(key)
+            print("connected to the gateway over TLS/TCP")
+        elif kind == RPC:
+            self.calls.start(message.request_id, message.body.text(1), message.body.text(2))
+        elif kind == PING:
+            self.link.write(framed(pong_message(message.body.number(1), mono_us())))
+
+    def run(self) -> None:
+        """Until the connection ends; raises RuntimeError with the reason."""
+        poll = Poll()
+        try:
+            while self.link.error == "":
+                poll.clear()
+                self.link.watch(poll)
+                self.calls.watch(poll)
+                poll.wait(20 if len(self.calls.running) > 0 else 250)
+                self.framer.feed(self.link.read())
+                while True:
+                    there, data = self.framer.next()
+                    if not there:
+                        break
+                    self._handle(Message(data))
+                self.calls.step()
+                for reply in self.calls.take():
+                    self.link.write(framed(reply))
+                now = now_ms()
+                if self.welcomed and now >= self.next_beat:
+                    self.next_beat = now + _HEARTBEAT_MS
+                    self.link.write(framed(heartbeat_message(now - self.started, 0, False, 0, True)))
+                elif not self.welcomed and now - self.started > 10000:
+                    raise RuntimeError("no Welcome from the gateway")
+            raise RuntimeError(self.link.error)
+        finally:
+            mem.free(poll.entries)
+
+
+def control_session(settings: Settings, identity: Identity, trust: Trust, daemon: Daemon) -> None:
+    link = tls_open(settings.host, settings.port + 1, SERVER_NAME, _ALPN, trust.pin)
+    calls = Calls(daemon)
+    try:
+        link.write(framed(identity.hello(trust.device_key(), CAP_DEVICE_KEY)))
+        ControlSession(link, trust, calls).run()
+    finally:
+        calls.close()
+        link.close()

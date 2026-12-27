@@ -30,6 +30,9 @@ Copy-Item "$root\app", "$TigrAndroid\android" $stage -Recurse
 [IO.File]::WriteAllText("$stage\tigr.toml", "[package]`nname = `"tigragent`"`nversion = `"0.1.0`"`n`n[[lib]]`nname = `"app`"`npath = `"main.tg`"`n")
 Invoke-Step 'libapp.so' { & $Daomai build --manifest-path "$stage\tigr.toml" --lib --target=android-arm64 --release -o "$out\lib\arm64-v8a\libapp.so" }
 
+# the gateway agent: an executable under a library name, so Android extracts it
+Invoke-Step 'agent' { & "$PSScriptRoot\build_agent.ps1" -Daomai $Daomai -Out "$out\lib\arm64-v8a\libdaomai_agent.so" }
+
 # APK
 [IO.File]::WriteAllText("$out\assets\dmv_build.txt", "$VersionCode")
 Invoke-Step 'aapt2 compile' { & "$bt\aapt2.exe" compile --dir "$root\resources\res" -o "$out\res.zip" }
@@ -38,6 +41,7 @@ Invoke-Step 'aapt2 link' { & "$bt\aapt2.exe" link -I $platform --manifest "$root
 Push-Location $out
 try {
     Invoke-Step 'add dex' { jar uf unsigned.apk classes.dex assets/dmv_build.txt }
+    Invoke-Step 'add agent' { jar uf unsigned.apk lib/arm64-v8a/libdaomai_agent.so }
     # stored, so the linker can load it from inside the APK
     Invoke-Step 'add lib' { jar uf0 unsigned.apk lib/arm64-v8a/libapp.so }
 } finally { Pop-Location }

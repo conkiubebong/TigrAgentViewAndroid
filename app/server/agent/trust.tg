@@ -1,0 +1,42 @@
+"""The gateway's certificate fingerprint and this phone's own key, kept in a
+directory the file API never touches."""
+
+from app.platform.linux.crypto import hex_bytes, hex_text
+from app.platform.linux.files import chmod, mkdir, read_text, rename, write_file
+from app.platform.linux.memory import utf8
+
+
+def _write_private(directory: str, name: str, data: str) -> None:
+    mkdir(directory, 448)
+    chmod(directory, 448)
+    path = directory + "/" + name
+    if write_file(path + ".tmp", utf8(data), 384):
+        rename(path + ".tmp", path)
+
+
+class Trust:
+    pin: list[int]            # empty until first contact
+    directory: str
+
+    def __init__(self, argument: list[int], directory: str):
+        """A pin given on the command line wins over the stored one."""
+        self.directory = directory
+        self.pin = argument
+        if len(self.pin) != 32:
+            stored = hex_bytes(read_text(directory + "/gateway.pin").strip())
+            empty: list[int] = []
+            self.pin = stored if len(stored) == 32 else empty
+
+    def confirm(self, seen: list[int]) -> None:
+        """After a gateway accepted us: pin it if nothing was pinned yet."""
+        if len(self.pin) == 0 and len(seen) == 32:
+            self.pin = seen
+            _write_private(self.directory, "gateway.pin", hex_text(seen))
+            print("gateway pinned " + hex_text(seen))
+
+    def device_key(self) -> str:
+        return read_text(self.directory + "/device.key").strip()
+
+    def save_device_key(self, key: str) -> None:
+        _write_private(self.directory, "device.key", key)
+        print("device key stored")

@@ -1,0 +1,101 @@
+"""Running a command to the end, with a deadline and a cap on what is kept."""
+
+import mem
+from app.platform.linux.memory import Buf, text_of_bytes
+from app.platform.linux.process import Child, now_ms, read_pipe, spawn
+from app.platform.linux.sockets import Poll
+
+OUTPUT_CAP = 262144
+_CHUNK = 16384
+
+
+class Output:
+    """One captured pipe; bytes past the cap are read and dropped."""
+    kept: Buf
+    cut: bool
+    open: bool
+
+    def __init__(self):
+        self.kept = Buf()
+        self.cut = False
+        self.open = True
+
+    def drain(self, fd: int, block: int) -> None:
+        while self.open:
+            got = read_pipe(fd, block, _CHUNK)
+            if got == 0:
+                return
+            if got < 0:
+                self.open = False
+                return
+            room = OUTPUT_CAP - self.kept.size()
+            self.kept.put(block, min(got, room))
+            if got > room:
+                self.cut = True
+
+
+class Command:
+    """`sh -c` or a program, polled from the agent's loop."""
+    child: Child
+    out: Output
+    err: Output
+    deadline: int
+    block: int
+    timed_out: bool
+    done: bool
+
+    def __init__(self, program: str, args: list[str], timeout_ms: int):
+        self.child = spawn(program, args, [], True)
+        self.out = Output()
+        self.err = Output()
+        self.deadline = now_ms() + timeout_ms
+        self.block = mem.alloc(_CHUNK)
+        self.timed_out = False
+        self.done = False
+
+    def watch(self, poll: Poll) -> None:
+        if self.out.open:
+            poll.add(self.child.out)
+        if self.err.open:
+            poll.add(self.child.err)
+
+    def step(self) -> bool:
+        """True once the command has ended or run out of time."""
+        if self.done:
+            return True
+        self.out.drain(self.child.out, self.block)
+        self.err.drain(self.child.err, self.block)
+        ended = self.child.poll()
+        if ended:
+            # a background process may still hold the pipes: take what is there
+            self.out.drain(self.child.out, self.block)
+            self.err.drain(self.child.err, self.block)
+            self.done = True
+        elif now_ms() > self.deadline:
+            self.timed_out = True
+            self.done = True
+        return self.done
+
+    def close(self) -> None:
+        """Kills whatever the command started and frees the pipes."""
+        self.child.kill_group()
+        self.child.close()
+        if self.block != 0:
+            mem.free(self.block)
+            self.block = 0
+        self.out.kept.free()
+        self.err.kept.free()
+
+
+def run(program: str, args: list[str], timeout_ms: int = 10000) -> str:
+    """Waits for a short command and returns its standard output."""
+    command = Command(program, args, timeout_ms)
+    poll = Poll()
+    while not command.step():
+        poll.clear()
+        command.watch(poll)
+        poll.wait(20)
+    text = text_of_bytes(command.out.kept.take(command.out.kept.size()))
+    command.close()
+    mem.free(poll.entries)
+    return text

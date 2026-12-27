@@ -52,11 +52,11 @@ def text_at(address: int, size: int) -> str:
     try:
         return raw.decode_utf8()
     except ValueError:
-        out = ""
+        parts: list[str] = []
         for i in range(size):
             byte = mem.read_u8(address + i)
-            out += chr(byte) if byte < 128 else chr(65533)
-        return out
+            parts.append(chr(byte) if byte < 128 else chr(65533))
+        return "".join(parts)
 
 
 def c_text_at(address: int, limit: int) -> str:

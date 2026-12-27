@@ -9,6 +9,8 @@ _MIN_INT = -9223372036854775807 - 1
 
 
 def text_bytes(text: str) -> list[int]:
+    """DaoMai 0.2.53 on ARM64 encodes a string made with `+` in quadratic
+    time, so large texts must come from `join`."""
     raw: list[u8] = text.encode_utf8z()
     out: list[int] = []
     for i in range(len(raw) - 1):

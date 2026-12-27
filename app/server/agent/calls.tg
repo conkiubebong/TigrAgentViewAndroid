@@ -1,0 +1,181 @@
+"""Calls that take a while, stepped from the session loop: `shell` and `auto`
+(a request to the automation daemon)."""
+
+import mem
+from app.core.agent.base64 import base64_text
+from app.core.auto.json import quote
+from app.platform.linux.fd import close
+from app.platform.linux.memory import Buf, block_of, text_of_bytes, utf8
+from app.platform.linux.process import Child, now_ms, spawn
+from app.platform.linux.run import Command
+from app.platform.linux.sockets import Poll, abstract_connect, receive, send
+from app.server.agent.device import resolve_apk
+
+_SOCKET = "daomai"
+_REPLY_CAP = 8388608
+
+
+class Call:
+    """One request; `step` returns True when `ok`, `result` and `error` are set."""
+    request_id: int
+    ok: bool
+    result: str
+    error: str
+
+    def __init__(self, request_id: int):
+        self.request_id = request_id
+        self.ok = False
+        self.result = ""
+        self.error = ""
+
+    def watch(self, poll: Poll) -> None:
+        pass
+
+    def step(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        pass
+
+
+class ShellCall(Call):
+    command: Command
+    timeout_ms: int
+
+    def __init__(self, request_id: int, text: str, timeout_ms: int):
+        self.request_id = request_id
+        self.ok = False
+        self.result = ""
+        self.error = ""
+        self.timeout_ms = timeout_ms
+        self.command = Command("/system/bin/sh", ["-c", text], timeout_ms)
+
+    def watch(self, poll: Poll) -> None:
+        self.command.watch(poll)
+
+    def step(self) -> bool:
+        if not self.command.step():
+            return False
+        if self.command.timed_out:
+            self.error = "timeout after " + str(self.timeout_ms) + " ms"
+            return True
+        c = self.command
+        out = c.out.kept.take(c.out.kept.size())
+        err = c.err.kept.take(c.err.kept.size())
+        self.ok = True
+        # joined, not concatenated: see the note in app/core/protocol/wire.tg
+        self.result = "".join(["{\"code\":", str(c.child.status),
+                               ",\"stdout\":", quote(text_of_bytes(out)),
+                               ",\"stderr\":", quote(text_of_bytes(err)),
+                               ",\"stdout_b64\":\"", base64_text(out),
+                               "\",\"stderr_b64\":\"", base64_text(err),
+                               "\",\"stdout_truncated\":", "true" if c.out.cut else "false",
+                               ",\"stderr_truncated\":", "true" if c.err.cut else "false", "}"])
+        return True
+
+    def close(self) -> None:
+        self.command.close()
+
+
+class Daemon:
+    """The automation daemon of the APK, started when nothing answers."""
+    jar: str
+    child: Child
+    started_at: int
+
+    def __init__(self, jar: str):
+        self.jar = jar
+        self.child = Child()
+        self.child.exited = True
+        self.started_at = 0
+
+    def start(self) -> None:
+        if not self.child.poll() or now_ms() - self.started_at < 10000:
+            return
+        apk = resolve_apk(self.jar)
+        if apk == "":
+            raise ValueError("the automation APK is not installed")
+        self.started_at = now_ms()
+        self.child = spawn("/system/bin/app_process", ["/", "com.daomai.agent.Main", "-server", _SOCKET], ["CLASSPATH=" + apk], False)
+
+
+class AutoCall(Call):
+    daemon: Daemon
+    line: Buf
+    reply: Buf
+    fd: int
+    deadline: int
+    block: int
+
+    def __init__(self, request_id: int, daemon: Daemon, text: str, timeout_ms: int):
+        self.request_id = request_id
+        self.ok = False
+        self.result = ""
+        self.error = ""
+        self.daemon = daemon
+        self.line = Buf()
+        self.line.values(utf8(text + "\n"))
+        self.reply = Buf()
+        self.fd = -1
+        self.deadline = now_ms() + timeout_ms
+        self.block = mem.alloc(65536)
+        if "\n" in text or text.strip() == "quit":
+            self.error = "refused command"
+
+    def watch(self, poll: Poll) -> None:
+        if self.fd >= 0:
+            poll.add(self.fd)
+
+    def step(self) -> bool:
+        if self.error != "":
+            return True
+        if now_ms() > self.deadline:
+            self.error = "the automation daemon did not answer in time"
+            return True
+        if self.fd < 0:
+            self.fd = abstract_connect(_SOCKET)
+            if self.fd < 0:
+                try:
+                    self.daemon.start()
+                except ValueError as problem:
+                    self.error = str(problem)
+                    return True
+                return False
+        while self.line.size() > 0:
+            sent = send(self.fd, self.line.at(), self.line.size())
+            if sent < 0:
+                self.error = "the automation daemon closed the connection"
+                return True
+            if sent == 0:
+                return False
+            self.line.drop(sent)
+        while True:
+            got = receive(self.fd, self.block, 65536)
+            if got == 0:
+                return False
+            if got < 0:
+                return self._finish()
+            self.reply.put(self.block, got)
+            if mem.read_u8(self.block + got - 1) == 10:
+                return self._finish()
+            if self.reply.size() > _REPLY_CAP:
+                self.error = "reply too long"
+                return True
+
+    def _finish(self) -> bool:
+        text = text_of_bytes(self.reply.take(self.reply.size()))
+        if text == "":
+            self.error = "the automation daemon closed the connection"
+        else:
+            self.ok = True
+            self.result = "".join(["{\"reply\":", quote(text.rstrip("\r\n")), "}"])
+        return True
+
+    def close(self) -> None:
+        close(self.fd)
+        self.fd = -1
+        self.line.free()
+        self.reply.free()
+        if self.block != 0:
+            mem.free(self.block)
+            self.block = 0

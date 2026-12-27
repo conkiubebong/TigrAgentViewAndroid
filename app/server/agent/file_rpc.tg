@@ -1,0 +1,102 @@
+"""The `ls`, `rm` and `mkdir` methods. No symbolic link below an allowed root:
+one could lead outside it."""
+
+from app.core.agent.file_policy import is_root, root_of, safe_path
+from app.core.auto.json import quote
+from app.platform.linux.files import FileInfo, file_info, list_dir, mkdir, rmdir, unlink
+
+
+def checked_path(path: str) -> str:
+    """`safe_path` plus the link check; raises ValueError."""
+    clean = safe_path(path)
+    current = root_of(clean)
+    for part in clean[len(current):len(clean)].split("/"):
+        if part == "":
+            continue
+        current += "/" + part
+        info = file_info(current)
+        if info.link:
+            raise ValueError("symbolic links are not allowed: " + current)
+        if not info.exists:
+            break
+    return clean
+
+
+class Entry:
+    name: str
+    info: FileInfo
+    key: str
+
+    def __init__(self, name: str, info: FileInfo):
+        self.name = name
+        self.info = info
+        self.key = ("0" if info.directory else "1") + name.lower()
+
+
+def list_reply(path: str) -> str:
+    """Directories first, then by name without case."""
+    clean = checked_path(path)
+    ok, names = list_dir(clean)
+    if not ok:
+        raise ValueError("cannot read " + clean)
+    by_key: dict[str, Entry] = {}
+    keys: list[str] = []
+    for name in names:
+        info = file_info(clean + "/" + name)
+        if info.exists:
+            entry = Entry(name, info)
+            key = entry.key + "\n" + name
+            by_key[key] = entry
+            keys.append(key)
+    keys.sort()
+    parts: list[str] = []
+    for key in keys:
+        e = by_key[key]
+        kind = "true" if e.info.directory else "false"
+        parts.append("{\"name\":" + quote(e.name) + ",\"dir\":" + kind + ",\"size\":" + str(e.info.size) + ",\"mtime\":" + str(e.info.mtime) + "}")
+    return "".join(["{\"path\":", quote(clean), ",\"entries\":[", ",".join(parts), "]}"])
+
+
+def _remove_tree(path: str, depth: int) -> None:
+    if depth > 64:
+        raise ValueError("directories nested too deeply")
+    info = file_info(path)
+    if info.directory:
+        ok, names = list_dir(path)
+        for name in names:
+            _remove_tree(path + "/" + name, depth + 1)
+        if not rmdir(path):
+            raise ValueError("cannot remove " + path)
+    elif not unlink(path):
+        raise ValueError("cannot remove " + path)
+
+
+def remove_reply(path: str, recursive: bool) -> str:
+    clean = checked_path(path)
+    if is_root(clean):
+        raise ValueError("refusing to delete a root")
+    info = file_info(clean)
+    if not info.exists:
+        raise ValueError("no such file: " + clean)
+    if info.directory and not recursive:
+        if not rmdir(clean):
+            raise ValueError("directory not empty or not removable: " + clean)
+    else:
+        _remove_tree(clean, 0)
+    return "{}"
+
+
+def make_dirs(path: str) -> None:
+    """Every missing directory below the allowed root."""
+    current = root_of(path)
+    for part in path[len(current):len(path)].split("/"):
+        if part == "":
+            continue
+        current += "/" + part
+        if not file_info(current).exists and not mkdir(current):
+            raise ValueError("cannot create " + current)
+
+
+def mkdir_reply(path: str) -> str:
+    make_dirs(checked_path(path))
+    return "{}"

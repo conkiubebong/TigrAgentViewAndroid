@@ -1,0 +1,14 @@
+"""Ed25519 adapter tigr_tls asks for. The gateway's certificate is ECDSA
+P-256, so Ed25519 is refused rather than implemented."""
+
+
+def derive_public_key_bytes(seed: list[int]) -> list[int]:
+    raise ValueError("Ed25519 is not supported")
+
+
+def sign_bytes(seed: list[int], message: list[int]) -> list[int]:
+    raise ValueError("Ed25519 is not supported")
+
+
+def verify_bytes(public: list[int], message: list[int], signature: list[int]) -> bool:
+    return False

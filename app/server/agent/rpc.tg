@@ -1,0 +1,85 @@
+"""Dispatching the gateway's RPC requests and collecting their results."""
+
+from app.core.auto.json import JSON_OBJECT, Json, parse_json
+from app.core.protocol.gateway import rpc_result_message
+from app.platform.linux.sockets import Poll
+from app.server.agent.calls import AutoCall, Call, Daemon, ShellCall
+from app.server.agent.device import number_or
+from app.server.agent.file_rpc import list_reply, mkdir_reply, remove_reply
+
+
+def _field(args: Json, name: str) -> str:
+    for i in range(len(args.keys)):
+        if args.keys[i] == name:
+            return args.items[i].text
+    return ""
+
+
+def _timeout(args: Json, usual: int, longest: int) -> int:
+    value = number_or(_field(args, "timeout_ms"), 0)
+    return usual if value <= 0 else min(value, longest)
+
+
+class Calls:
+    """The calls still running, and replies ready to send."""
+    daemon: Daemon
+    running: list[Call]
+    replies: list[list[int]]
+
+    def __init__(self, daemon: Daemon):
+        self.daemon = daemon
+        self.running = []
+        self.replies = []
+
+    def start(self, request_id: int, method: str, text: str) -> None:
+        try:
+            args = parse_json(text if text != "" else "{}")
+            if args.kind != JSON_OBJECT:
+                raise ValueError("arguments are not an object")
+            if method == "shell" or method == "auto":
+                if len(self.running) >= 16:
+                    raise ValueError("too many calls at once")
+                command = _field(args, "cmd")
+                if command == "":
+                    raise ValueError("missing cmd")
+                if method == "shell":
+                    self.running.append(ShellCall(request_id, command, _timeout(args, 30000, 600000)))
+                else:
+                    self.running.append(AutoCall(request_id, self.daemon, command, _timeout(args, 20000, 120000)))
+                return
+            result = ""
+            if method == "ls":
+                result = list_reply(_field(args, "path"))
+            elif method == "rm":
+                result = remove_reply(_field(args, "path"), _field(args, "recursive") == "true")
+            elif method == "mkdir":
+                result = mkdir_reply(_field(args, "path"))
+            else:
+                raise ValueError("unknown method " + method)
+            self.replies.append(rpc_result_message(request_id, True, result, ""))
+        except ValueError as problem:
+            self.replies.append(rpc_result_message(request_id, False, "", str(problem)))
+
+    def watch(self, poll: Poll) -> None:
+        for call in self.running:
+            call.watch(poll)
+
+    def step(self) -> None:
+        left: list[Call] = []
+        for call in self.running:
+            if call.step():
+                self.replies.append(rpc_result_message(call.request_id, call.ok, call.result, call.error))
+                call.close()
+            else:
+                left.append(call)
+        self.running = left
+
+    def take(self) -> list[list[int]]:
+        out = self.replies
+        self.replies = []
+        return out
+
+    def close(self) -> None:
+        for call in self.running:
+            call.close()
+        self.running = []

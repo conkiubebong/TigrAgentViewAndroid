@@ -1,0 +1,15 @@
+# name  sha256  url  (release archives of public tigr_* modules)
+tigr_aead  b69517d6ede18fc374c8e240532419918c769306110533eade4151436676178c  https://github.com/conkiubebong/tigr_aead/releases/download/v0.2.1/tigr_aead-v0.2.1.zip
+tigr_asn1  51126524ce92beec6b596a0b6918825b3d5a9f55dfc396d17d2b3ec0ac33ece3  https://github.com/conkiubebong/tigr_asn1/releases/download/v0.2.0/tigr_asn1-v0.2.0.zip
+tigr_bytesutil  f32af480582a44468a621c4b23df464d11a0bc2ab00c99c73f9c682f7fef5de5  https://github.com/conkiubebong/tigr_bytesutil/releases/download/v0.2.1/tigr_bytesutil-v0.2.1.zip
+tigr_checksums  804c0f25989193b50be4da85ff9ff7a0ff31d131624770763b1af5676a39f02f  https://github.com/conkiubebong/tigr_checksums/releases/download/v0.3.1/tigr_checksums-v0.3.1.zip
+tigr_ed25519  c4990737667d7546370d8694071ddc0188f9b55c1e5c83e9a18448ca9c54dc9e  https://github.com/conkiubebong/tigr_ed25519/releases/download/v0.2.1/tigr_ed25519-v0.2.1.zip
+tigr_hmac  5d9902b7f036f3be8bd689cdfdb7734fe7b49524739c091db4362ab2c5d4c0d5  https://github.com/conkiubebong/tigr_hmac/releases/download/v0.2.1/tigr_hmac-v0.2.1.zip
+tigr_p256  40e6ae560e354255ef2aa05bdc58fd33b15acbd8e1e90871b8ae093ae6fec01a  https://github.com/conkiubebong/tigr_p256/releases/download/v0.2.1/tigr_p256-v0.2.1.zip
+tigr_p384  d8866aa7b4e4f55bead2ba7e7649bea0c02dcfdd726022dc6f43af8bc479c461  https://github.com/conkiubebong/tigr_p384/releases/download/v0.1.0/tigr_p384-v0.1.0.zip
+tigr_random  cca264b731f8844c2530d178f43b3507613ca5a00fa5bb2eafcb04c0c21daf1d  https://github.com/conkiubebong/tigr_random/releases/download/v0.1.0/tigr_random-v0.1.0.zip
+tigr_rsa  299cce26eb2cd6cb1974d8ab851d69025586bfd0b99bbb387edc1060e5e2507f  https://github.com/conkiubebong/tigr_rsa/releases/download/v0.1.0/tigr_rsa-v0.1.0.zip
+tigr_sha256  93a80b3bc15254ff9cadd8f53c58bb8b948fecc3a19735f4ea48651426646ccd  https://github.com/conkiubebong/tigr_sha256/releases/download/v0.4.1/tigr_sha256-v0.4.1.zip
+tigr_tls  81c5b93926873cc26a5da06e31f37869bac6db4505fcc1eaadc29fba061a8a9b  https://github.com/conkiubebong/tigr_tls/releases/download/v0.2.0/tigr_tls-v0.2.0.zip
+tigr_x25519  61715f07ac75076363ac2110fdf590fa109c7a4147f774e70ff3053e931f5b40  https://github.com/conkiubebong/tigr_x25519/releases/download/v0.2.0/tigr_x25519-v0.2.0.zip
+tigr_x509  40d63ce740912c2a808dbf65f25f9d54e05e144061acedeb1b8e1306e6746b24  https://github.com/conkiubebong/tigr_x509/releases/download/v0.2.1/tigr_x509-v0.2.1.zip

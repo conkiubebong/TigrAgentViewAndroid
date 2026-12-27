@@ -1,0 +1,19 @@
+"""Standard base64 with padding, for command output in RPC replies."""
+
+_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def base64_text(data: list[int]) -> str:
+    parts: list[str] = []
+    for i in range(0, len(data), 3):
+        left = len(data) - i
+        value = data[i] << 16
+        if left > 1:
+            value |= data[i + 1] << 8
+        if left > 2:
+            value |= data[i + 2]
+        parts.append(_ALPHABET[value >> 18])
+        parts.append(_ALPHABET[(value >> 12) & 63])
+        parts.append(_ALPHABET[(value >> 6) & 63] if left > 1 else "=")
+        parts.append(_ALPHABET[value & 63] if left > 2 else "=")
+    return "".join(parts)

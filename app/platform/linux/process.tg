@@ -239,3 +239,8 @@ def mono_us() -> int:
 
 def now_ms() -> int:
     return _clock(1) // 1000
+
+
+def wall_ms() -> int:
+    """Unix time, for certificate validity."""
+    return _clock(0) // 1000

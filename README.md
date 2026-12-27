@@ -11,13 +11,16 @@ Working:
 - video, audio and control server (`com.genymobile.scrcpy.Server`), speaking
   the scrcpy protocol
 
-In progress: the gateway agent (`libdaomai_agent.so`). Its Linux layer is in
-`app/platform/linux`; the connection to the gateway is not written yet.
+- gateway agent (`lib/arm64-v8a/libdaomai_agent.so`, `agent/main.tg`), so far over
+  TLS/TCP only: hello, device key, heartbeat, ping, `shell`, `auto`, `ls`, `rm`, `mkdir`
+
+Not ported from the Rust agent yet: QUIC, video and audio upload, file streams
+(push, pull, exec) and screen size. A phone connected by this agent shows no picture.
 
 ## Build
 
 ```powershell
-.\tools\build.ps1          # writes work\daomai.apk
+.\tools\build.ps1          # writes work\daomai.apk (fetches modules on first use)
 ```
 
 Needs the Android SDK (build tools, platform 36), a JDK and the `tigr_android`
@@ -31,6 +34,7 @@ module (`-TigrAndroid <path>`). Without `-Keystore` a debug key is used.
 .\test\ui\smoke.ps1 -Serial <phone>               # daemon
 .\test\ui\layout.ps1 -Serial <phone>              # layout and selectors
 .\test\ui\stream.ps1 -Serial <phone> -Checks -Audio   # video, audio, control
+.\test\agent\gateway.ps1 -Serial <phone>               # agent against the Rust gateway in WSL
 ```
 
 Use a test phone: the UI tests touch the screen. They do not replace an

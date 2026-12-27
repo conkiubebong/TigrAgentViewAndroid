@@ -1,0 +1,6 @@
+"""The gateway agent, packaged as lib/<abi>/libdaomai_agent.so."""
+
+import sys
+from app.server.agent.agent import agent_main
+
+sys.exit(agent_main(sys.argv[1:len(sys.argv)]))

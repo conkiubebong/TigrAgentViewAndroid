@@ -1,0 +1,84 @@
+"""What the agent says about its phone, and the APK it runs from."""
+
+import mem
+from app.core.protocol.gateway import Hello, hello_message
+from app.platform.linux.crypto import Sha256, hex_text
+from app.platform.linux.fd import close
+from app.platform.linux.files import file_info, open_read, read
+from app.platform.linux.run import run
+from app.server.agent.settings import Settings
+
+VERSION = "1.0.0-tigr"
+
+
+def number_or(text: str, other: int) -> int:
+    try:
+        return int(text)
+    except ValueError:
+        return other
+
+
+def getprop(name: str) -> str:
+    return run("/system/bin/getprop", [name]).strip()
+
+
+def resolve_apk(spec: str) -> str:
+    """`pkg:NAME` through pm, preferring base.apk; a plain path as it is. ""
+    when it is not installed."""
+    if not spec.startswith("pkg:"):
+        return spec if file_info(spec).exists else ""
+    found = ""
+    for line in run("/system/bin/pm", ["path", spec[4:len(spec)]]).split("\n"):
+        if line.startswith("package:"):
+            path = line[8:len(line)].strip()
+            if found == "" or path.endswith("/base.apk"):
+                found = path
+    return found
+
+
+def file_sha256(path: str) -> str:
+    fd = open_read(path) if path != "" else -1
+    if fd < 0:
+        return ""
+    block = mem.alloc(1048576)
+    hasher = Sha256()
+    while True:
+        got = read(fd, block, 1048576)
+        if got <= 0:
+            break
+        hasher.update(block, got)
+    mem.free(block)
+    close(fd)
+    return hex_text(hasher.digest())
+
+
+class Identity:
+    """Read once at start."""
+    device_id: str
+    token: str
+    model: str
+    release: str
+    sdk: int
+    apk_sha: str
+
+    def __init__(self, settings: Settings):
+        self.device_id = settings.device_id if settings.device_id != "" else getprop("ro.serialno")
+        self.token = settings.token
+        self.model = getprop("ro.product.model")
+        self.release = getprop("ro.build.version.release")
+        sdk = getprop("ro.build.version.sdk")
+        self.sdk = number_or(sdk, 0)
+        self.apk_sha = file_sha256(resolve_apk(settings.jar))
+
+    def hello(self, device_key: str, caps: int) -> list[int]:
+        h = Hello()
+        h.device_id = self.device_id
+        h.token = self.token
+        h.model = self.model
+        h.android_release = self.release
+        h.sdk = self.sdk
+        h.agent_version = VERSION
+        h.device_key = device_key
+        h.caps = caps
+        h.apk_sha = self.apk_sha
+        return hello_message(h)

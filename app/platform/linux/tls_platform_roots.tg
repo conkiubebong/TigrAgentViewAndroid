@@ -1,0 +1,8 @@
+"""Adapter tigr_tls asks for: the agent pins the gateway certificate, so it
+never reads a system trust store."""
+
+from x509 import Certificate
+
+
+def platform_root_certs() -> list[Certificate]:
+    return []

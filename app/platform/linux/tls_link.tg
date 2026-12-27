@@ -1,0 +1,118 @@
+"""A TLS 1.3 client connection (tigr_tls) over a non-blocking TCP socket. The
+gateway is known by the SHA-256 of its certificate."""
+
+import mem
+from tls import ClientConfig, Connection, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, new_client
+from app.platform.linux.crypto import sha256
+from app.platform.linux.fd import close
+from app.platform.linux.files import random_bytes
+from app.platform.linux.memory import Buf, list_of
+from app.platform.linux.process import now_ms, wall_ms
+from app.platform.linux.sockets import Poll, receive, send, tcp_connect
+
+_CHUNK = 16384
+
+
+class TlsLink:
+    fd: int
+    tls: Connection
+    out: Buf
+    block: int
+    error: str                # set once the connection is unusable
+
+    def __init__(self, fd: int, tls: Connection):
+        self.fd = fd
+        self.tls = tls
+        self.out = Buf()
+        self.block = mem.alloc(_CHUNK)
+        self.error = ""
+
+    def write(self, data: list[int]) -> None:
+        if self.error == "":
+            self.tls.write(data)
+            self.flush()
+
+    def flush(self) -> None:
+        if self.tls.has_output():
+            self.out.values(self.tls.take_output())
+        while self.out.size() > 0 and self.error == "":
+            sent = send(self.fd, self.out.at(), self.out.size())
+            if sent < 0:
+                self.error = "connection lost"
+            if sent <= 0:
+                return
+            self.out.drop(sent)
+
+    def read(self) -> list[int]:
+        """The plaintext that has arrived; sets `error` when the peer is gone."""
+        closed = False
+        for turn in range(64):
+            got = receive(self.fd, self.block, _CHUNK)
+            if got == 0:
+                break
+            if got < 0:
+                closed = True
+                break
+            if not self.tls.feed(list_of(self.block, got)):
+                self.error = "TLS: " + self.tls.error_message()
+                break
+        self.flush()
+        plain = self.tls.read()
+        if self.error == "" and (closed or self.tls.is_peer_closed()):
+            self.error = "closed by the gateway"
+        return plain
+
+    def watch(self, poll: Poll) -> None:
+        poll.add(self.fd, self.out.size() > 0)
+
+    def fingerprint(self) -> list[int]:
+        """SHA-256 of the certificate the gateway presented."""
+        chain = self.tls.peer_certificates()
+        if len(chain) == 0:
+            empty: list[int] = []
+            return empty
+        return sha256(chain[0])
+
+    def close(self) -> None:
+        close(self.fd)
+        self.fd = -1
+        if self.block != 0:
+            mem.free(self.block)
+            self.block = 0
+        self.out.free()
+
+
+def tls_open(host: str, port: int, server_name: str, alpn: str, pin: list[int], timeout_ms: int = 10000) -> TlsLink:
+    """Connects and finishes the handshake; raises RuntimeError on failure.
+    An empty `pin` accepts any certificate: the caller records it (first use)."""
+    fd = tcp_connect(host, port, timeout_ms)
+    if fd < 0:
+        raise RuntimeError("cannot connect to " + host + ":" + str(port))
+    config = ClientConfig(server_name)
+    config.alpn = [alpn]
+    config.suites = [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384]
+    config.seed = random_bytes(48)
+    config.now_ms = wall_ms()
+    config.use_system_roots = False
+    config.check_hostname = False
+    if len(pin) == 32:
+        config.pinned_certs = [pin]
+    else:
+        config.insecure_skip_verify = True
+    link = TlsLink(fd, new_client(config))
+    deadline = now_ms() + timeout_ms
+    poll = Poll()
+    link.flush()
+    while link.error == "" and not link.tls.is_handshake_complete():
+        poll.clear()
+        link.watch(poll)
+        poll.wait(100)
+        link.read()
+        if link.error == "" and now_ms() > deadline:
+            link.error = "TLS handshake timed out"
+    mem.free(poll.entries)
+    if link.error != "":
+        reason = link.error
+        link.close()
+        raise RuntimeError(reason)
+    return link

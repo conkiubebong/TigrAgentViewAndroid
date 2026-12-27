@@ -1,0 +1,36 @@
+"""Replaces tigr_tls 0.2.0's root loader for Android: the original imports
+crypt32 unconditionally, which an Android binary cannot link. Roots come from
+the platform adapter (none: the agent pins its gateway)."""
+
+from pem import decode_all, PemError
+from x509 import Certificate, parse_certificate, X509Error
+from tls_platform_roots import platform_root_certs
+from ._wire import TlsError, ALERT_INTERNAL_ERROR
+
+
+def _fail(why: str) -> TlsError:
+    return TlsError(ALERT_INTERNAL_ERROR, "could not load the system trust store: " + why)
+
+
+def load_roots_pem(data: list[int]) -> list[Certificate]:
+    out: list[Certificate] = []
+    try:
+        for block in decode_all(data):
+            if block.type != "CERTIFICATE":
+                continue
+            try:
+                out.append(parse_certificate(block.data))
+            except X509Error as e:
+                continue
+    except PemError as pe:
+        raise _fail("malformed PEM bundle")
+    if len(out) == 0:
+        raise _fail("no usable certificate in the PEM bundle")
+    return out
+
+
+def system_roots() -> list[Certificate]:
+    found: list[Certificate] = platform_root_certs()
+    if len(found) == 0:
+        raise _fail("it holds no usable root for server authentication")
+    return found

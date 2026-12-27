@@ -1,0 +1,39 @@
+"""Which paths the gateway may touch: shared storage and /data/local/tmp,
+without `..`, and never the agent's own pin and key."""
+
+ROOTS = ["/sdcard", "/storage/emulated/0", "/data/local/tmp"]
+PRIVATE_DIR = "/data/local/tmp/.daomai"
+
+
+def is_under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "/")
+
+
+def safe_path(path: str) -> str:
+    """The path without `.` and doubled slashes; raises ValueError when it is
+    not allowed."""
+    if not path.startswith("/"):
+        raise ValueError("path must be absolute")
+    parts: list[str] = []
+    for part in path.split("/"):
+        if part == "..":
+            raise ValueError("invalid path component")
+        if part != "" and part != ".":
+            parts.append(part)
+    clean = "/" + "/".join(parts)
+    if root_of(clean) == "" or is_under(clean, PRIVATE_DIR):
+        raise ValueError("path not allowed: " + clean)
+    return clean
+
+
+def root_of(path: str) -> str:
+    """The longest allowed root holding `path`, or ""."""
+    found = ""
+    for root in ROOTS:
+        if is_under(path, root) and len(root) > len(found):
+            found = root
+    return found
+
+
+def is_root(path: str) -> bool:
+    return path in ROOTS

@@ -1,0 +1,43 @@
+import sys
+from app.core.agent.base64 import base64_text
+from app.core.agent.file_policy import is_root, safe_path
+
+
+class Tally:
+    failed: int
+
+    def __init__(self):
+        self.failed = 0
+
+
+TALLY = Tally()
+
+
+def check(name: str, ok: bool) -> None:
+    print(("PASS " if ok else "FAIL ") + name)
+    if not ok:
+        TALLY.failed += 1
+
+
+def refused(path: str) -> bool:
+    try:
+        safe_path(path)
+    except ValueError:
+        return True
+    return False
+
+
+def main() -> None:
+    check("shared storage", safe_path("/sdcard/Download/a.txt") == "/sdcard/Download/a.txt")
+    check("dots and slashes", safe_path("/sdcard//./a/") == "/sdcard/a")
+    check("parent", refused("/sdcard/../data/system"))
+    check("outside", refused("/data/data/x") and refused("/sdcardx") and refused("/"))
+    check("relative", refused("relative/a") and refused(""))
+    check("agent state", refused("/data/local/tmp/.daomai/device.key") and refused("/data/local/tmp/.daomai"))
+    check("a look-alike is fine", safe_path("/data/local/tmp/.daomai_screen") != "")
+    check("roots", is_root("/sdcard") and not is_root("/sdcard/a"))
+    check("base64", base64_text([]) == "" and base64_text([102]) == "Zg==" and base64_text([102, 111]) == "Zm8=" and base64_text([102, 111, 111, 98, 97, 114]) == "Zm9vYmFy")
+    sys.exit(TALLY.failed)
+
+
+main()

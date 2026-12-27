@@ -1,0 +1,61 @@
+"""The agent's command line: `--gateway host:port [--id ID] [--token T]
+[--jar pkg:NAME|path] [--pin HEX] [--state DIR]`."""
+
+from app.core.agent.file_policy import PRIVATE_DIR
+from app.platform.linux.crypto import hex_bytes
+
+
+class Settings:
+    host: str
+    port: int                 # the QUIC port; TLS/TCP listens one above
+    device_id: str
+    token: str
+    jar: str
+    pin: list[int]            # empty: pin on first contact
+    state: str                # pin, key and the single-instance name; tests move it
+
+    def __init__(self):
+        self.host = ""
+        self.port = 0
+        self.device_id = ""
+        self.token = "dev"
+        self.jar = "pkg:com.daomai.agent"
+        self.pin = []
+        self.state = PRIVATE_DIR
+
+
+def parse_settings(args: list[str]) -> Settings:
+    """Raises ValueError with what is wrong."""
+    out = Settings()
+    gateway = ""
+    i = 0
+    while i < len(args):
+        key = args[i]
+        if i + 1 >= len(args):
+            raise ValueError("missing value for " + key)
+        value = args[i + 1]
+        i += 2
+        if key == "--gateway":
+            gateway = value
+        elif key == "--id":
+            out.device_id = value
+        elif key == "--token":
+            out.token = value
+        elif key == "--jar":
+            out.jar = value
+        elif key == "--state":
+            out.state = value
+        elif key == "--pin":
+            out.pin = hex_bytes(value.strip())
+            if len(out.pin) != 32:
+                raise ValueError("--pin is not a SHA-256")
+        elif key != "--stream-version":
+            raise ValueError("unknown arg " + key)
+    colon = gateway.rfind(":")
+    if colon <= 0:
+        raise ValueError("usage: --gateway host:port [--id ID] [--token T] [--jar PATH] [--pin HEX]")
+    out.host = gateway[0:colon]
+    out.port = int(gateway[colon + 1:len(gateway)])
+    if out.port <= 0 or out.port > 65534:
+        raise ValueError("bad gateway port")
+    return out

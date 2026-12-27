@@ -6,10 +6,15 @@ Android calls; everything under `app/platform` does.
 | File | What it does |
 | --- | --- |
 | `main.tg` | Entry of libapp.so: binds the native methods of the generated classes. |
+| `agent/main.tg` | The gateway agent, packaged as lib/<abi>/libdaomai_agent.so. |
+| `app/core/agent/base64.tg` | Standard base64 with padding, for command output in RPC replies. |
+| `app/core/agent/file_policy.tg` | Which paths the gateway may touch: shared storage and /data/local/tmp, without `..`, and never the agent's own pin and key. |
 | `app/core/auto/command.tg` | Parsing request lines and writing replies. |
 | `app/core/auto/gesture.tg` | The path of a human-looking swipe (30 % / 40 % / 30 %). |
 | `app/core/auto/json.tg` | The little JSON the daemon needs: parsing selectors, writing replies. |
 | `app/core/auto/selector.tg` | uiautomator2-style selectors and the -layout field filter. |
+| `app/core/protocol/gateway.tg` | Agent <-> gateway messages: the envelope, the control-stream framing and the header in front of every access unit. |
+| `app/core/protocol/wire.tg` | The part of protobuf the gateway protocol uses: varints and length-delimited fields. |
 | `app/core/video/scr_options.tg` | `key=value` options of the video server (version 4.1-daomai). |
 | `app/core/video/scr_pointers.tg` | Turns single touch messages into Android motion events: the pointer list, multi-touch actions and the mouse button sequence. |
 | `app/core/video/scr_protocol.tg` | Control messages from the PC, all big-endian. |
@@ -46,11 +51,26 @@ Android calls; everything under `app/platform` does.
 | `app/platform/linux/files.tg` | Files, directories, the CPU architecture and random bytes. |
 | `app/platform/linux/memory.tg` | Bytes and text in native memory, and a growable byte queue. |
 | `app/platform/linux/process.tg` | Child processes in their own group, and the monotonic clock. |
+| `app/platform/linux/run.tg` | Running a command to the end, with a deadline and a cap on what is kept. |
 | `app/platform/linux/sockets.tg` | UDP, TCP and abstract-socket connections, and poll(). |
+| `app/platform/linux/tls_link.tg` | A TLS 1.3 client connection (tigr_tls) over a non-blocking TCP socket. |
+| `app/platform/linux/tls_platform_roots.tg` | Adapter tigr_tls asks for: the agent pins the gateway certificate, so it never reads a system trust store. |
+| `app/platform/linux/tls_platform_sig.tg` | Ed25519 adapter tigr_tls asks for. |
+| `app/platform/linux/x509_platform_sig.tg` | Ed25519 adapter tigr_tls asks for. |
+| `app/server/agent/agent.tg` | Start-up and the reconnect loop. |
+| `app/server/agent/calls.tg` | Calls that take a while, stepped from the session loop: `shell` and `auto` (a request to the automation daemon). |
+| `app/server/agent/control_session.tg` | The control-only session over TLS/TCP: Hello, heartbeats, ping and RPC. |
+| `app/server/agent/device.tg` | What the agent says about its phone, and the APK it runs from. |
+| `app/server/agent/file_rpc.tg` | The `ls`, `rm` and `mkdir` methods. |
+| `app/server/agent/rpc.tg` | Dispatching the gateway's RPC requests and collecting their results. |
+| `app/server/agent/settings.tg` | The agent's command line: `--gateway host:port [--id ID] [--token T] [--jar pkg:NAME/path] [--pin HEX] [--state DIR]`. |
+| `app/server/agent/trust.tg` | The gateway's certificate fingerprint and this phone's own key, kept in a directory the file API never touches. |
 | `tools/dexgen/dex.tg` | A small DEX writer: classes whose methods are native, plus the few method bodies Android needs in bytecode (a constructor that calls super, and a static initializer that loads the library). |
 | `tools/dexgen/dex_bytes.tg` | Byte output and the two checksums of a DEX header. |
 | `tools/dexgen/dex_model.tg` | The classes to write: names, access flags and which body each method gets. |
 | `tools/dexgen/dex_pool.tg` | The sorted string, type, prototype, field and method tables. |
 | `tools/dexgen/gen.tg` | Writes classes.dex: the Java classes the APK needs, all native. |
 
-External module: `tigr_android` (imported as `android.*`), copied into the build stage by `tools/build.ps1`.
+External modules: `tigr_android` (imported as `android.*`), copied into the build stage by
+`tools/build.ps1`; the TLS stack of the agent, pinned in `tools/modules.lock` and fetched into
+`modules/` by `tools/fetch_modules.ps1`, which also applies `tools/patches`.
