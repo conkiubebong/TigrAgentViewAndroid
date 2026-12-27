@@ -22,9 +22,25 @@ TIMEOUT_REPLY = "err TimeoutException: null"
 
 class Automation:
     handle: int       # global reference, 0 until connected
+    thread: int
 
     def __init__(self):
         self.handle = 0
+        self.thread = 0
+
+    def close(self) -> None:
+        """The handler thread keeps the VM alive: a one-shot verb must stop it."""
+        if self.handle == 0:
+            return
+        try:
+            JNI.call_void(self.handle, _AUTOMATION, "disconnect", "()V", [])
+            JNI.call_bool(self.thread, "android/os/HandlerThread", "quit", "()Z", [])
+        except RuntimeError:
+            pass
+        JNI.drop_global(self.handle)
+        JNI.drop_global(self.thread)
+        self.handle = 0
+        self.thread = 0
 
     def connect(self) -> None:
         if self.handle != 0:
@@ -35,6 +51,7 @@ class Automation:
         link = JNI.new("android/app/UiAutomationConnection", "()V", [])
         automation = JNI.new(_AUTOMATION, "(Landroid/os/Looper;Landroid/app/IUiAutomationConnection;)V", [looper, link])
         JNI.call_void(automation, _AUTOMATION, "connect", "()V", [])
+        self.thread = JNI.global_ref(thread)
         self.handle = JNI.global_ref(automation)
 
     def root(self) -> int:

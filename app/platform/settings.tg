@@ -1,0 +1,190 @@
+"""System settings the host asks for: clock and time zone, language, Wi-Fi."""
+
+from android.jni import Jni
+from display import sdk, service
+from platform_jni import JNI, java_string
+from shell import run_shell
+
+_SHELL = "com.android.shell"
+_STRING = "Ljava/lang/String;"
+
+
+def _interface(name: str, service_name: str) -> int:
+    return JNI.call_static(name + "$Stub", "asInterface", "(Landroid/os/IBinder;)L" + name + ";", [service(service_name)])
+
+
+# ── clock ────────────────────────────────────────────────────────────────────
+
+def set_clock(millis: str, zone: str) -> str:
+    """Manual time from the host; automatic time is turned off so it stays."""
+    run_shell("settings put global auto_time 0")
+    run_shell("settings put global auto_time_zone 0")
+    alarm_class = "android/app/IAlarmManager"
+    alarm = 0
+    try:
+        alarm = _interface(alarm_class, "alarm")
+    except RuntimeError:
+        pass
+    if zone != "":
+        done = False
+        if alarm != 0:
+            try:
+                JNI.call_void(alarm, alarm_class, "setTimeZone", "(Ljava/lang/String;)V", [java_string(JNI, zone)])
+                done = True
+            except RuntimeError:
+                pass
+        if not done:
+            quoted = "'" + zone.replace("'", "") + "'"
+            run_shell("setprop persist.sys.timezone " + quoted)
+    if millis != "":
+        value = 0
+        for ch in millis.strip():
+            digit = "0123456789".find(ch)
+            if digit < 0:
+                return "err java.lang.NumberFormatException: " + millis
+            value = value * 10 + digit
+        done = False
+        if alarm != 0:
+            try:
+                done = JNI.call_bool(alarm, alarm_class, "setTime", "(J)Z", [value])
+            except RuntimeError:
+                pass
+        if not done:
+            run_shell("cmd alarm set-time " + str(value))
+    return "ok"
+
+
+# ── language ─────────────────────────────────────────────────────────────────
+
+def set_locale(tag: str) -> str:
+    if tag == "":
+        return "err empty locale"
+    parts = tag.replace("_", "-").split("-")
+    language = parts[0]
+    country = ""
+    if len(parts) > 1:
+        country = parts[1]
+    manager_class = "android/app/IActivityManager"
+    configuration = "android/content/res/Configuration"
+    try:
+        manager = _interface(manager_class, "activity")
+        config = JNI.call(manager, manager_class, "getConfiguration", "()L" + configuration + ";", [])
+        locale = JNI.new("java/util/Locale", "(" + _STRING + _STRING + ")V", [java_string(JNI, language), java_string(JNI, country)])
+        JNI.call_static_void("java/util/Locale", "setDefault", "(Ljava/util/Locale;)V", [locale])
+        if sdk() >= 24:
+            locales = JNI.new_array("java/util/Locale", 1)
+            JNI.set_element(locales, 0, locale)
+            listed = JNI.new("android/os/LocaleList", "([Ljava/util/Locale;)V", [locales])
+            JNI.call_void(config, configuration, "setLocales", "(Landroid/os/LocaleList;)V", [listed])
+        else:
+            JNI.set_object(config, configuration, "locale", "Ljava/util/Locale;", locale)
+        try:
+            JNI.set_bool(config, configuration, "userSetLocale", True)
+        except RuntimeError:
+            pass
+        try:
+            JNI.call_void(manager, manager_class, "updatePersistentConfigurationWithAttribution",
+                          "(L" + configuration + ";" + _STRING + _STRING + ")V", [config, java_string(JNI, _SHELL), 0])
+        except RuntimeError:
+            JNI.call_void(manager, manager_class, "updatePersistentConfiguration", "(L" + configuration + ";)V", [config])
+        return "ok"
+    except RuntimeError as error:
+        return "err " + str(error)
+
+
+# ── Wi-Fi ────────────────────────────────────────────────────────────────────
+
+_CONFIGURATION = "android/net/wifi/WifiConfiguration"
+_IP = "android/net/IpConfiguration"
+_STATIC = "android/net/StaticIpConfiguration"
+
+
+def _address(text: str) -> int:
+    return JNI.call_static("java/net/InetAddress", "getByName", "(Ljava/lang/String;)Ljava/net/InetAddress;",
+                           [java_string(JNI, text)])
+
+
+def _static_address(ip: str, gateway: str, dns: str) -> int:
+    """An IpConfiguration with a fixed address; "a.b.c.d/24" (default /24)."""
+    prefix = 24
+    address = ip
+    slash = ip.find("/")
+    if slash > 0:
+        address = ip[:slash]
+        prefix = int(ip[slash + 1:].strip())
+    link = JNI.new("android/net/LinkAddress", "(Ljava/net/InetAddress;I)V", [_address(address), prefix])
+    servers = JNI.new("java/util/ArrayList", "()V", [])
+    for one in dns.split(","):
+        if one.strip() != "":
+            JNI.call_bool(servers, "java/util/ArrayList", "add", "(Ljava/lang/Object;)Z", [_address(one.strip())])
+    if sdk() >= 30:
+        builder_class = _STATIC + "$Builder"
+        same = ")L" + builder_class + ";"
+        builder = JNI.new(builder_class, "()V", [])
+        JNI.call(builder, builder_class, "setIpAddress", "(Landroid/net/LinkAddress;" + same, [link])
+        if gateway != "":
+            JNI.call(builder, builder_class, "setGateway", "(Ljava/net/InetAddress;" + same, [_address(gateway)])
+        JNI.call(builder, builder_class, "setDnsServers", "(Ljava/lang/Iterable;" + same, [servers])
+        fixed = JNI.call(builder, builder_class, "build", "()L" + _STATIC + ";", [])
+    else:
+        fixed = JNI.new(_STATIC, "()V", [])
+        JNI.set_object(fixed, _STATIC, "ipAddress", "Landroid/net/LinkAddress;", link)
+        if gateway != "":
+            JNI.set_object(fixed, _STATIC, "gateway", "Ljava/net/InetAddress;", _address(gateway))
+        listed = JNI.object_field(fixed, _STATIC, "dnsServers", "Ljava/util/ArrayList;")
+        JNI.call_bool(listed, "java/util/ArrayList", "addAll", "(Ljava/util/Collection;)Z", [servers])
+    config = JNI.new(_IP, "()V", [])
+    assignment = _IP + "$IpAssignment"
+    static = JNI.static_object(assignment, "STATIC", "L" + assignment + ";")
+    JNI.call_void(config, _IP, "setIpAssignment", "(L" + assignment + ";)V", [static])
+    JNI.call_void(config, _IP, "setStaticIpConfiguration", "(L" + _STATIC + ";)V", [fixed])
+    return config
+
+
+def _save(manager: int, config: int) -> int:
+    name = "android/net/wifi/IWifiManager"
+    head = "(L" + _CONFIGURATION + ";"
+    package = java_string(JNI, _SHELL)
+    if sdk() >= 31:
+        return JNI.call_int(manager, name, "addOrUpdateNetwork", head + _STRING + "Landroid/os/Bundle;)I", [config, package, 0])
+    if sdk() >= 29:
+        return JNI.call_int(manager, name, "addOrUpdateNetwork", head + _STRING + ")I", [config, package])
+    return JNI.call_int(manager, name, "addOrUpdateNetwork", head + ")I", [config])
+
+
+def _enable(manager: int, network: int, join: bool) -> str:
+    name = "android/net/wifi/IWifiManager"
+    try:
+        if sdk() >= 29:
+            JNI.call_bool(manager, name, "enableNetwork", "(IZ" + _STRING + ")Z",
+                          [network, 1 if join else 0, java_string(JNI, _SHELL)])
+        else:
+            JNI.call_bool(manager, name, "enableNetwork", "(IZ)Z", [network, 1 if join else 0])
+        return "joined" if join else "enabled"
+    except RuntimeError:
+        return "saved BUT NOT enabled (no usable enableNetwork overload) - the phone will not join it"
+
+
+def add_wifi(ssid: str, security: str, password: str, ip: str, gateway: str, dns: str, join: bool) -> str:
+    """Stores a network, optionally with a static address; `cmd wifi` cannot."""
+    try:
+        config = JNI.new(_CONFIGURATION, "()V", [])
+        JNI.set_object(config, _CONFIGURATION, "SSID", _STRING, java_string(JNI, "\"" + ssid + "\""))
+        keys = JNI.object_field(config, _CONFIGURATION, "allowedKeyManagement", "Ljava/util/BitSet;")
+        if security == "" or security.lower() == "open":
+            JNI.call_void(keys, "java/util/BitSet", "set", "(I)V", [0])       # KeyMgmt.NONE
+        else:
+            JNI.set_object(config, _CONFIGURATION, "preSharedKey", _STRING, java_string(JNI, "\"" + password + "\""))
+            JNI.call_void(keys, "java/util/BitSet", "set", "(I)V", [1])       # KeyMgmt.WPA_PSK
+        JNI.set_int(config, _CONFIGURATION, "status", 2)                      # Status.ENABLED
+        if ip != "":
+            fixed = _static_address(ip, gateway, dns)
+            JNI.call_void(config, _CONFIGURATION, "setIpConfiguration", "(L" + _IP + ";)V", [fixed])
+        manager = _interface("android/net/wifi/IWifiManager", "wifi")
+        network = _save(manager, config)
+        if network < 0:
+            return "err addOrUpdateNetwork refused (netId=" + str(network) + ") - shell may lack NETWORK_SETTINGS on this build"
+        # storing alone leaves a network the phone never joins
+        return "ok netId=" + str(network) + " " + _enable(manager, network, join)
+    except (RuntimeError, ValueError) as error:
+        return "err " + str(error)

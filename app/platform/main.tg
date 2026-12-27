@@ -21,6 +21,7 @@ def _main(env: int, cls: int, args: int) -> None:
     JNI.env = env
     try:
         JNI.call_static_void("android/os/Looper", "prepareMainLooper", "()V", [])
+        JNI.quiet = True
         run(strings(JNI, args))
     except Exception as error:
         log_error("main: " + str(error))
