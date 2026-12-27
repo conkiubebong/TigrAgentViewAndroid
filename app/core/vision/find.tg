@@ -352,7 +352,9 @@ def find_images(pixels: Pixels, template: Pixels, threshold: float, region: Regi
     h = template.height
     if w <= 0 or h <= 0 or w > area.x2 - area.x1 or h > area.y2 - area.y1:
         return result
-    mark = gray_from(template, Region(0, 0, w, h))
+    # a local: DaoMai 0.2.53 leaks a temporary passed straight into this call
+    whole_area = Region(0, 0, w, h)
+    mark = gray_from(template, whole_area)
     if _flat(mark):
         mark.free()
         return result

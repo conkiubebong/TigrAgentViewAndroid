@@ -71,7 +71,9 @@ class Commands:
     def reply(self, line: str) -> str:
         JNI.push_frame()
         try:
-            return self._reply(words_of(line), line.strip())
+            # a local: DaoMai 0.2.53 never frees the list when it goes straight into the call
+            words = words_of(line)
+            return self._reply(words, line.strip())
         finally:
             JNI.pop_frame()
 

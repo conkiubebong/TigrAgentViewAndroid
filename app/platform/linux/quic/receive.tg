@@ -66,7 +66,9 @@ def _receive_packet(q: State, space: Space, packet: Received, now: int) -> None:
     if packet.kind == INITIAL and not q.heard:
         q.peer_id = packet.source
     q.heard = True
-    eliciting = _handle_frames(q, space, Cursor(q.scratch, size), now)
+    # a local: DaoMai 0.2.53 leaks a temporary passed straight into this call
+    cursor = Cursor(q.scratch, size)
+    eliciting = _handle_frames(q, space, cursor, now)
     delay = 25000 if packet.kind == APPLICATION else 0
     space.note_received(header.number, eliciting, now, delay)
 

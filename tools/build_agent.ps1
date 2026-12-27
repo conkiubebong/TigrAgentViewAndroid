@@ -1,6 +1,7 @@
-# Builds agent/main.tg into the executable the APK carries as libdaomai_agent.so.
-param([string]$Daomai = 'daomai', [string]$Out = '', [string]$TigrAndroid = 'E:\github\tigr_android')
+﻿# Builds agent/main.tg into the executable the APK carries as libdaomai_agent.so.
+param([string]$Daomai = 'daomai', [string]$Out = '', [string]$TigrAndroid = '')
 $root = Split-Path $PSScriptRoot -Parent
+if ($TigrAndroid -eq '') { $TigrAndroid = Join-Path $root 'vendor\tigr_android' }
 if ($Out -eq '') { $Out = Join-Path $root 'work\libdaomai_agent.so' }
 & (Join-Path $PSScriptRoot 'fetch_modules.ps1')
 $paths = @('--path', $root, '--path', (Join-Path $root 'app\platform\linux'), '--path', $TigrAndroid)

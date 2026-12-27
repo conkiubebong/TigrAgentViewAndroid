@@ -95,7 +95,9 @@ def _write_application(q: State, room: int, frames: list[Frame]) -> bool:
     before = q.payload.size()
     while len(q.path_replies) > 0:
         write_varint(q.payload, 27)
-        q.payload.values(q.path_replies.pop(0))
+        # a local: DaoMai 0.2.53 leaks a pop() result passed straight into a call
+        echo = q.path_replies.pop(0)
+        q.payload.values(echo)
     _write_control(q, room, frames)
     while len(q.datagrams) > 0:
         size = len(q.datagrams[0])
@@ -105,7 +107,9 @@ def _write_application(q: State, room: int, frames: list[Frame]) -> bool:
                 continue
             break
         write_frame(q.payload, 49, size)
-        q.payload.values(q.datagrams.pop(0))
+        # a local: DaoMai 0.2.53 leaks a pop() result passed straight into a call
+        datagram = q.datagrams.pop(0)
+        q.payload.values(datagram)
     urgent: list[SendStream] = []
     rest: list[SendStream] = []
     for id in q.outgoing:

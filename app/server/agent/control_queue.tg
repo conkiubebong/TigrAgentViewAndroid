@@ -52,7 +52,9 @@ class ControlQueue:
             if self.out.size() == 0:
                 if len(self.waiting) == 0:
                     return
-                self.out.values(self.waiting.pop(0))
+                # a local: DaoMai 0.2.53 leaks a pop() result passed straight into a call
+                message = self.waiting.pop(0)
+                self.out.values(message)
             sent = send(self.fd, self.out.at(), self.out.size())
             if sent < 0:
                 raise ValueError("control socket write failed")

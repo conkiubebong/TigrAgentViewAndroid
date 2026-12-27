@@ -169,7 +169,9 @@ class QuicSession:
             there, data = self.framer.next()
             if not there:
                 break
-            self._handle(Message(data))
+            # a local: a temporary passed straight into a call is not freed by DaoMai 0.2.53
+            message = Message(data)
+            self._handle(message)
         replies: list[list[int]] = []
         pongs: list[int] = []
         for stream in self.main:

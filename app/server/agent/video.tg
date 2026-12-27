@@ -261,7 +261,9 @@ class VideoStream:
             feed.want_key = False
             self.request_idr()
         if len(self.later) > 0 and now >= self.later_at:
-            self._apply(self.later.pop(0))
+            # a local: DaoMai 0.2.53 leaks a pop() result passed straight into a call
+            change = self.later.pop(0)
+            self._apply(change)
         if self.server[0].child.poll():
             raise ValueError("the video server exited: " + self.server[0].last_words())
         self._watchdog(feed, now)

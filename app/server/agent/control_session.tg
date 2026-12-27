@@ -70,7 +70,9 @@ class ControlSession:
                     there, data = self.framer.next()
                     if not there:
                         break
-                    self._handle(Message(data))
+                    # a local: DaoMai 0.2.53 leaks a temporary passed straight into this call
+                    message = Message(data)
+                    self._handle(message)
                 self.calls.step()
                 for reply in self.calls.take():
                     self.link.write(framed(reply))

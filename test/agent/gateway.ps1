@@ -15,7 +15,7 @@ function Test-That($name, $ok, $detail = '') {
     if ($ok) { "ok   $name" } else { "FAIL $name $detail"; $script:failed++ }
 }
 
-& $adb -s $Serial shell "pkill -f '$remote/agent'; rm -rf $remote/state $remote/files; mkdir -p $remote" | Out-Null
+& $adb -s $Serial shell "rm -rf $remote/state $remote/files; mkdir -p $remote; pkill -f '$remote/[a]gent'" | Out-Null
 & $adb -s $Serial push "$work\libdaomai_agent.so" "$remote/agent" | Out-Null
 & $adb -s $Serial push "$work\daomai.apk" "$remote/daomai.apk" | Out-Null
 & $adb -s $Serial shell "chmod 755 $remote/agent"

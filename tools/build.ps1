@@ -1,6 +1,6 @@
 ﻿# Builds work/daomai.apk. Android SDK tools only package it (aapt2, zipalign,
 # apksigner); every byte of code comes from Tigr.
-param([string]$Daomai = 'daomai', [string]$TigrAndroid = 'E:\github\tigr_android',
+param([string]$Daomai = 'daomai', [string]$TigrAndroid = '',
     [int]$VersionCode = 1, [string]$VersionName = '1.0',
     [string]$Keystore = '', [string]$KeyPassFile = '', [string]$KeyAlias = 'daomai',
     # install next to the real agent for device tests; class names stay the same
@@ -8,6 +8,7 @@ param([string]$Daomai = 'daomai', [string]$TigrAndroid = 'E:\github\tigr_android
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+if ($TigrAndroid -eq '') { $TigrAndroid = Join-Path $root 'vendor\tigr_android' }
 $work = Join-Path $root 'work'
 $out = Join-Path $work 'apk'
 $stage = Join-Path $work 'stage'
