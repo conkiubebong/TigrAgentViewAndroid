@@ -1,0 +1,225 @@
+"""`key=value` options of the video server (version 4.1-daomai)."""
+
+VERSION = "4.1-daomai"
+
+
+class CodecOption:
+    key: str
+    kind: str          # int | long | float | string
+    value: str
+
+    def __init__(self, key: str, kind: str, value: str):
+        self.key = key
+        self.kind = kind
+        self.value = value
+
+
+class Options:
+    scid: int
+    log_level: str
+    video: bool
+    audio: bool
+    control: bool
+    tunnel_forward: bool
+    send_device_meta: bool
+    send_dummy_byte: bool
+    send_frame_meta: bool
+    send_stream_meta: bool
+    clipboard_autosync: bool
+    video_heartbeat: bool
+    downsize_on_error: bool
+    power_on: bool
+    daomai_large: bool
+    max_size: int
+    max_fps: float
+    video_bit_rate: int
+    video_encoder: str
+    video_codec_options: list[CodecOption]
+    audio_codec: str
+    audio_bit_rate: int
+    audio_encoder: str
+    list_encoders: bool
+    list_apps: bool
+    icon_of: str
+    unknown: list[str]
+
+    def __init__(self):
+        self.scid = -1
+        self.log_level = "debug"
+        self.video = True
+        self.audio = True
+        self.control = True
+        self.tunnel_forward = False
+        self.send_device_meta = True
+        self.send_dummy_byte = True
+        self.send_frame_meta = True
+        self.send_stream_meta = True
+        self.clipboard_autosync = True
+        self.video_heartbeat = False
+        self.downsize_on_error = True
+        self.power_on = True
+        self.daomai_large = False
+        self.max_size = 0
+        self.max_fps = 0.0
+        self.video_bit_rate = 8000000
+        self.video_encoder = ""
+        self.video_codec_options = []
+        self.audio_codec = "opus"
+        self.audio_bit_rate = 128000
+        self.audio_encoder = ""
+        self.list_encoders = False
+        self.list_apps = False
+        self.icon_of = ""
+        self.unknown = []
+
+    def socket_name(self) -> str:
+        if self.scid == -1:
+            return "scrcpy"
+        parts: list[str] = []
+        for i in range(8):
+            digit = (self.scid >> (28 - i * 4)) & 15
+            parts.append("0123456789abcdef"[digit])
+        return "scrcpy_" + "".join(parts)
+
+
+def _number(text: str, key: str) -> int:
+    sign = 1
+    body = text
+    if body.startswith("-"):
+        sign = -1
+        body = body[1:]
+    value = 0
+    if len(body) == 0 or len(body) > 12:
+        raise ValueError("invalid value for " + key + ": " + text)
+    for ch in body:
+        digit = "0123456789".find(ch)
+        if digit < 0:
+            raise ValueError("invalid value for " + key + ": " + text)
+        value = value * 10 + digit
+    return sign * value
+
+
+def _hex(text: str) -> int:
+    if text == "-1":
+        return -1
+    value = 0
+    if len(text) == 0 or len(text) > 8:
+        raise ValueError("invalid scid: " + text)
+    for ch in text.lower():
+        digit = "0123456789abcdef".find(ch)
+        if digit < 0:
+            raise ValueError("invalid scid: " + text)
+        value = value * 16 + digit
+    if value > 2147483647:
+        raise ValueError("invalid scid: " + text)
+    return value
+
+
+def _bool(text: str) -> bool:
+    return text.lower() == "true"
+
+
+def split_codec_options(text: str) -> list[CodecOption]:
+    """`key[:type]=value,...` where `\\,` and `\\\\` are literal."""
+    items: list[str] = []
+    current: list[str] = []
+    escaped = False
+    for ch in text:
+        if escaped:
+            current.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ",":
+            items.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    items.append("".join(current))
+    out: list[CodecOption] = []
+    for item in items:
+        if item == "":
+            continue
+        at = item.find("=")
+        if at < 0:
+            raise ValueError("'=' expected in codec option: " + item)
+        key = item[:at]
+        value = item[at + 1:]
+        kind = "int"
+        colon = key.find(":")
+        if colon >= 0:
+            kind = key[colon + 1:]
+            key = key[:colon]
+        if kind != "int" and kind != "long" and kind != "float" and kind != "string":
+            raise ValueError("invalid codec option type: " + kind)
+        out.append(CodecOption(key, kind, value))
+    return out
+
+
+def parse_options(args: list[str]) -> Options:
+    """Everything after the client version. Raises ValueError on a bad value;
+    unknown keys are collected, not refused (the host sends `pc=`)."""
+    o = Options()
+    for arg in args:
+        at = arg.find("=")
+        if at < 0:
+            raise ValueError("invalid key=value pair: " + arg)
+        key = arg[:at]
+        value = arg[at + 1:]
+        if key == "scid":
+            o.scid = _hex(value)
+        elif key == "log_level":
+            o.log_level = value.lower()
+        elif key == "video":
+            o.video = _bool(value)
+        elif key == "audio":
+            o.audio = _bool(value)
+        elif key == "control":
+            o.control = _bool(value)
+        elif key == "tunnel_forward":
+            o.tunnel_forward = _bool(value)
+        elif key == "send_device_meta":
+            o.send_device_meta = _bool(value)
+        elif key == "send_dummy_byte":
+            o.send_dummy_byte = _bool(value)
+        elif key == "send_frame_meta":
+            o.send_frame_meta = _bool(value)
+        elif key == "send_stream_meta":
+            o.send_stream_meta = _bool(value)
+        elif key == "clipboard_autosync":
+            o.clipboard_autosync = _bool(value)
+        elif key == "video_heartbeat":
+            o.video_heartbeat = _bool(value)
+        elif key == "downsize_on_error":
+            o.downsize_on_error = _bool(value)
+        elif key == "power_on":
+            o.power_on = _bool(value)
+        elif key == "daomai_large":
+            o.daomai_large = _bool(value)
+        elif key == "max_size":
+            o.max_size = max(0, _number(value, key))
+        elif key == "max_fps":
+            dot = value.find(".")
+            whole = value if dot < 0 else value[:dot]
+            o.max_fps = float(max(0, _number(whole if whole != "" else "0", key)))
+        elif key == "video_bit_rate":
+            o.video_bit_rate = _number(value, key)
+        elif key == "video_encoder":
+            o.video_encoder = value
+        elif key == "video_codec_options":
+            o.video_codec_options = split_codec_options(value)
+        elif key == "audio_codec":
+            o.audio_codec = value.lower()
+        elif key == "audio_bit_rate":
+            o.audio_bit_rate = _number(value, key)
+        elif key == "audio_encoder":
+            o.audio_encoder = value
+        elif key == "list_encoders":
+            o.list_encoders = _bool(value)
+        elif key == "list_apps":
+            o.list_apps = _bool(value)
+        elif key == "icon_of":
+            o.icon_of = value
+        elif key != "audio_source" and key != "cleanup" and key != "video_codec":
+            o.unknown.append(key)
+    return o

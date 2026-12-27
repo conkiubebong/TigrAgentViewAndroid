@@ -1,0 +1,346 @@
+"""`app_process ... com.genymobile.scrcpy.Server 4.1-daomai`: screen, sound and
+control over up to three sockets, all served by one loop.
+
+DaoMai's native backend has no threads, so nothing here may block: sockets are
+written without waiting and the encoder is polled with a short timeout."""
+
+import mem
+import time
+from android.cmem import c_text
+from android.jni import Jni
+from cast_audio import Audio
+from cast_control import Controller
+from cast_list import list_apps, list_encoders, list_icons
+from cast_log import error, info, set_level, warn
+from cast_net import Outbox, Receiver, Waiter, connect_abstract, print_line
+from cast_video import RESET_CLIENT, Video
+from platform_jni import JNI, text_of
+from scr_options import VERSION, Options, parse_options
+from scr_protocol import Incoming, next_message
+from unix_socket import accept_client, close, listen_abstract, peer_uid, wait_readable, write_all
+
+_HANDSHAKE_MS = 15000
+
+
+@extern("C", dll="libc.so")
+def getenv(name: int) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="getuid")
+def _getuid() -> u32:
+    pass
+
+@extern("C", dll="libc.so")
+def setuid(uid: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so")
+def _exit(status: i32) -> None:
+    pass
+
+
+def _environment(name: str) -> str:
+    text = c_text(name)
+    found = getenv(text)
+    mem.free(text)
+    if found == 0:
+        return ""
+    raw: list[u8] = []
+    while mem.read_u8(found + len(raw)) != 0:
+        raw.append(u8(mem.read_u8(found + len(raw))))
+    return raw.decode_utf8()
+
+
+class Channels:
+    video: int
+    audio: int
+    control: int
+
+    def __init__(self):
+        self.video = -1
+        self.audio = -1
+        self.control = -1
+
+
+def _accept(server: int, deadline: float) -> int:
+    own = int(_getuid())
+    while True:
+        left = int((deadline - time.time()) * 1000.0)
+        if left <= 0 or not wait_readable(server, left):
+            raise RuntimeError("no connection within " + str(_HANDSHAKE_MS // 1000) + " seconds")
+        fd = accept_client(server)
+        if fd < 0:
+            continue
+        uid = peer_uid(fd)
+        if uid == 0 or uid == 2000 or uid == own:
+            return fd
+        warn("refused a connection from uid " + str(uid))
+        close(fd)
+
+
+def _open(options: Options) -> Channels:
+    name = options.socket_name()
+    channels = Channels()
+    order: list[int] = []
+    wanted = [options.video, options.audio, options.control]
+    if options.tunnel_forward:
+        server = listen_abstract(name)
+        deadline = time.time() + float(_HANDSHAKE_MS) / 1000.0
+        for i in range(3):
+            fd = -1
+            if wanted[i]:
+                fd = _accept(server, deadline)
+                if len(order) == 0 and options.send_dummy_byte:
+                    _send_bytes(fd, [0])
+            order.append(fd)
+        close(server)
+    else:
+        for i in range(3):
+            fd = -1
+            if wanted[i]:
+                fd = connect_abstract(name)
+            order.append(fd)
+    channels.video = order[0]
+    channels.audio = order[1]
+    channels.control = order[2]
+    return channels
+
+
+def _send_bytes(fd: int, values: list[int]) -> None:
+    block = mem.alloc(len(values) + 1)
+    for i in range(len(values)):
+        value = values[i]
+        mem.write_u8(block + i, value)
+    write_all(fd, block, len(values))
+    mem.free(block)
+
+
+def _device_meta(channels: Channels) -> None:
+    first = channels.video if channels.video >= 0 else (channels.audio if channels.audio >= 0 else channels.control)
+    model = JNI.static_object("android/os/Build", "MODEL", "Ljava/lang/String;")
+    raw: list[u8] = _java_text(model).encode_utf8z()
+    values: list[int] = []
+    for i in range(64):
+        byte = 0
+        if i < 63 and i < len(raw):
+            byte = int(raw[i])
+        values.append(byte)
+    _send_bytes(first, values)
+
+
+def _java_text(value: int) -> str:
+    from_java = JNI.call(value, "java/lang/Object", "toString", "()Ljava/lang/String;", [])
+    return _text(from_java)
+
+
+def _text(value: int) -> str:
+    return text_of(JNI, value)
+
+
+class Session:
+    options: Options
+    channels: Channels
+    video: Video
+    audio: Audio
+    controller: Controller
+    video_out: Outbox
+    audio_out: Outbox
+    control_out: Outbox
+    receiver: Receiver
+    incoming: Incoming
+    finished: bool
+    waiter: Waiter
+    busy_until: float     # input lately: look at the control socket sooner
+
+    def __init__(self, options: Options, channels: Channels):
+        self.options = options
+        self.channels = channels
+        self.video_out = Outbox(channels.video)
+        self.audio_out = Outbox(channels.audio)
+        self.control_out = Outbox(channels.control)
+        self.video = Video(options, self.video_out)
+        self.audio = Audio(options, self.audio_out)
+        self.controller = Controller(self.video, self.control_out, options.control and options.clipboard_autosync)
+        self.receiver = Receiver(channels.control)
+        self.incoming = Incoming()
+        self.finished = False
+        self.waiter = Waiter()
+        self.busy_until = 0.0
+
+    def _read_control(self) -> None:
+        while True:
+            got = self.receiver.read()
+            if got <= 0:
+                break
+            self.busy_until = time.time() + 1.0
+            chunk = self.receiver.chunk
+            for i in range(got):
+                self.incoming.add(mem.read_u8(chunk + i))
+            while True:
+                found, message = next_message(self.incoming)
+                if not found:
+                    break
+                self.controller.handle(message)
+            self.incoming.compact()
+        if self.receiver.closed:
+            self.finished = True
+
+    def _video_step(self) -> None:
+        self.video_out.flush()
+        if self.video_out.broken:
+            self.finished = True
+            return
+        video = self.video
+        if video.reset_flags != 0 and video.running:
+            # what is queued belongs to this session: let it leave first
+            if self.video_out.pending():
+                return
+            video.stop()
+        if not video.running:
+            if not self.video_out.pending():
+                try:
+                    video.start()
+                except RuntimeError as reason:
+                    video.failed(str(reason))
+            return
+        if self.video_out.pending():
+            return
+        try:
+            # the wait is how late a control message can be seen; a picture
+            # ends it at once
+            video.pump(4000 if time.time() < self.busy_until else 33000)
+        except RuntimeError as reason:
+            video.failed(str(reason))
+        self.video_out.flush()
+
+    def run(self) -> None:
+        options = self.options
+        if options.control and options.power_on:
+            JNI.push_frame()
+            try:
+                if not self.controller.interactive():
+                    self.controller.tap_key(26, 0)
+                    time.sleep(0.5)
+            except RuntimeError as reason:
+                warn("could not power the screen on: " + str(reason))
+            finally:
+                JNI.pop_frame()
+        if options.video:
+            self.video.open()
+        if options.audio:
+            self.audio.start()
+        next_display = 0.0
+        next_clipboard = 0.0
+        while not self.finished:
+            now = time.time()
+            if options.control:
+                self._read_control()
+                self.controller.tick(now)
+                if now >= next_clipboard:
+                    next_clipboard = now + 0.5
+                    JNI.push_frame()
+                    try:
+                        self.controller.watch_clipboard()
+                    finally:
+                        JNI.pop_frame()
+                self.control_out.flush()
+                if self.control_out.broken:
+                    break
+            if options.audio:
+                self.audio_out.flush()
+                if self.audio_out.broken:
+                    break
+                if not self.audio_out.pending():
+                    self.audio.pump()
+                    self.audio_out.flush()
+                if self.audio.failed and not self.audio_out.pending():
+                    raise RuntimeError("audio failed")
+                if not options.video and not options.control and not self.audio.active and not self.audio_out.pending():
+                    break
+            if options.video:
+                if now >= next_display:
+                    next_display = now + 0.5
+                    JNI.push_frame()
+                    try:
+                        self.video.watch_display()
+                    finally:
+                        JNI.pop_frame()
+                JNI.push_frame()
+                try:
+                    self._video_step()
+                finally:
+                    JNI.pop_frame()
+            # the encoder's wait above paces a running video; otherwise sleep here
+            blocked = self.video_out.fd if options.video and self.video_out.pending() else -1
+            if blocked >= 0 or not options.video or not self.video.running:
+                self.waiter.wait(self.channels.control if options.control else -1, blocked, 4)
+
+    def close(self) -> None:
+        if self.options.control:
+            self.controller.release_input()
+        if self.options.video:
+            self.video.close()
+        if self.options.audio:
+            self.audio.close()
+
+
+def _serve(options: Options) -> None:
+    channels = _open(options)
+    if options.send_device_meta:
+        _device_meta(channels)
+    session = Session(options, channels)
+    try:
+        session.run()
+    finally:
+        session.close()
+
+
+def _print_device() -> None:
+    def build(cls: str, name: str) -> str:
+        return _java_text(JNI.static_object(cls, name, "Ljava/lang/String;"))
+
+    info("Device: [" + build("android/os/Build", "MANUFACTURER") + "] " + build("android/os/Build", "BRAND") + " "
+         + build("android/os/Build", "MODEL") + " (Android " + build("android/os/Build$VERSION", "RELEASE") + ")")
+
+
+def _run(args: list[str]) -> int:
+    client = args[0] if len(args) > 0 else ""
+    if client != VERSION:
+        # the whole answer to a version probe: print nothing before it
+        print_line(2, "[server] ERROR: The server version (" + VERSION + ") does not match the client (" + client + ")")
+        return 1
+    words: list[str] = []
+    for i in range(1, len(args)):
+        word = args[i]
+        words.append(word)
+    for word in _environment("DMV_ARGS").replace("\t", " ").replace("\n", " ").split(" "):
+        if word != "":
+            words.append(word)
+    options = parse_options(words)
+    set_level(options.log_level)
+    if int(_getuid()) == 0:
+        setuid(u32(2000))
+    for key in options.unknown:
+        warn("Unknown server option: " + key)
+    JNI.call_static_void("android/os/Looper", "prepareMainLooper", "()V", [])
+    _print_device()
+    if options.list_encoders or options.list_apps or options.icon_of != "":
+        if options.list_encoders:
+            list_encoders()
+        if options.list_apps:
+            list_apps()
+        if options.icon_of != "":
+            list_icons(options.icon_of)
+        return 0
+    _serve(options)
+    return 0
+
+
+def run_server(args: list[str]) -> None:
+    status = 1
+    try:
+        status = _run(args)
+    except Exception as reason:
+        error(str(reason))
+    # leave at once: codec and binder threads would keep the VM alive
+    _exit(i32(status))

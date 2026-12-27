@@ -1,0 +1,158 @@
+"""The one-shot listings: encoders, apps and app icons."""
+
+from android.jni import Jni
+from bitmap import png_base64
+from cast_log import info
+from display import sdk
+from platform_jni import JNI, java_string, text_of
+from shell_context import shell_context
+
+_DETAILS = "android/media/MediaCodecInfo"
+_PACKAGES = "android/content/pm/PackageManager"
+_APP = "android/content/pm/ApplicationInfo"
+
+
+def _call_text(obj: int, cls: str, method: str) -> str:
+    return text_of(JNI, JNI.call(obj, cls, method, "()Ljava/lang/String;", []))
+
+
+def list_encoders() -> None:
+    catalogue = JNI.new("android/media/MediaCodecList", "(I)V", [0])
+    codecs = JNI.call(catalogue, "android/media/MediaCodecList", "getCodecInfos", "()[L" + _DETAILS + ";", [])
+    videos = [("h264", "video/avc"), ("h265", "video/hevc"), ("av1", "video/av01"), ("vp8", "video/x-vnd.on2.vp8"),
+              ("vp9", "video/x-vnd.on2.vp9")]
+    audios = [("opus", "audio/opus"), ("aac", "audio/mp4a-latm"), ("flac", "audio/flac"), ("raw", "audio/raw")]
+    info("List of video encoders:" + _encoders(codecs, videos, "video"))
+    info("List of audio encoders:" + _encoders(codecs, audios, "audio"))
+
+
+def _encoders(codecs: int, kinds: list[tuple[str, str]], family: str) -> str:
+    out = ""
+    release = sdk()
+    for pair in kinds:
+        for i in range(JNI.array_length(codecs)):
+            JNI.push_frame()
+            try:
+                codec = JNI.element(codecs, i)
+                if not JNI.call_bool(codec, _DETAILS, "isEncoder", "()Z", []):
+                    continue
+                types = JNI.call(codec, _DETAILS, "getSupportedTypes", "()[Ljava/lang/String;", [])
+                matched = False
+                for k in range(JNI.array_length(types)):
+                    if text_of(JNI, JNI.element(types, k)).lower() == pair[1]:
+                        matched = True
+                if not matched:
+                    continue
+                name = _call_text(codec, _DETAILS, "getName")
+                line = "\n    --" + family + "-codec=" + pair[0] + " --" + family + "-encoder=" + name
+                if release >= 29:
+                    while len(line) < 70:
+                        line += " "
+                    if JNI.call_bool(codec, _DETAILS, "isSoftwareOnly", "()Z", []):
+                        line += " (sw)"
+                    elif JNI.call_bool(codec, _DETAILS, "isHardwareAccelerated", "()Z", []):
+                        line += " (hw)"
+                    else:
+                        line += " (hybrid)"
+                    if JNI.call_bool(codec, _DETAILS, "isVendor", "()Z", []):
+                        line += " [vendor]"
+                    if JNI.call_bool(codec, _DETAILS, "isAlias", "()Z", []):
+                        line += " (alias for " + _call_text(codec, _DETAILS, "getCanonicalName") + ")"
+                out += line
+            finally:
+                JNI.pop_frame()
+    return out
+
+
+def _manager() -> int:
+    return JNI.call(shell_context(), "android/content/Context", "getPackageManager", "()L" + _PACKAGES + ";", [])
+
+
+class App:
+    label: str
+    package: str
+    system: bool
+
+    def __init__(self, label: str, package: str, system: bool):
+        self.label = label
+        self.package = package
+        self.system = system
+
+    def key(self) -> str:
+        return ("0" if self.system else "1") + self.label + chr(1) + self.package
+
+
+def list_apps() -> None:
+    info("Processing Android apps... (this may take some time)")
+    manager = _manager()
+    listed = JNI.call(manager, _PACKAGES, "getInstalledApplications", "(I)Ljava/util/List;", [128])
+    apps: list[App] = []
+    launch = "(Ljava/lang/String;)Landroid/content/Intent;"
+    for i in range(JNI.call_int(listed, "java/util/List", "size", "()I", [])):
+        JNI.push_frame()
+        try:
+            item = JNI.call(listed, "java/util/List", "get", "(I)Ljava/lang/Object;", [i])
+            enabled = JNI.object_bool(item, _APP, "enabled")
+            package = text_of(JNI, JNI.object_field(item, _APP, "packageName", "Ljava/lang/String;"))
+            name = java_string(JNI, package)
+            if not enabled:
+                continue
+            if (JNI.call(manager, _PACKAGES, "getLaunchIntentForPackage", launch, [name]) == 0
+                    and JNI.call(manager, _PACKAGES, "getLeanbackLaunchIntentForPackage", launch, [name]) == 0):
+                continue
+            label = JNI.call(manager, _PACKAGES, "getApplicationLabel",
+                             "(L" + _APP + ";)Ljava/lang/CharSequence;", [item])
+            title = _call_text(label, "java/lang/Object", "toString")
+            apps.append(App(title, package, (JNI.get_int(item, _APP, "flags") & 1) != 0))
+        finally:
+            JNI.pop_frame()
+    keyed: dict[str, App] = {}
+    order: list[str] = []
+    for app in apps:
+        key = app.key()
+        keyed[key] = app
+        order.append(key)
+    order.sort()
+    out: list[str] = ["List of apps:"]
+    for key in order:
+        app = keyed[key]
+        units = 0
+        for ch in app.label:
+            units += 2 if ord(ch) >= 65536 else 1
+        gap = " " * (30 - units) if units < 30 else "\n   " + " " * 30
+        out.append("\n " + ("*" if app.system else "-") + " " + app.label + gap + " " + app.package)
+    info("".join(out))
+
+
+def list_icons(packages: str) -> None:
+    manager = _manager()
+    for part in packages.split(","):
+        package = part.strip()
+        if package == "":
+            continue
+        JNI.push_frame()
+        try:
+            info("DAOMAI_APP_ICON:" + package + ":" + _icon(manager, package))
+        except RuntimeError as error:
+            info("DAOMAI_APP_ICON_ERR:" + package + ":" + str(error))
+        finally:
+            JNI.pop_frame()
+
+
+def _icon(manager: int, package: str) -> str:
+    drawable = JNI.call(manager, _PACKAGES, "getApplicationIcon",
+                        "(Ljava/lang/String;)Landroid/graphics/drawable/Drawable;", [java_string(JNI, package)])
+    config = JNI.static_object("android/graphics/Bitmap$Config", "ARGB_8888", "Landroid/graphics/Bitmap$Config;")
+    bitmap = JNI.call_static("android/graphics/Bitmap", "createBitmap",
+                             "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;", [128, 128, config])
+    canvas = JNI.new("android/graphics/Canvas", "(Landroid/graphics/Bitmap;)V", [bitmap])
+    cls = "android/graphics/drawable/Drawable"
+    JNI.call_void(drawable, cls, "setBounds", "(IIII)V", [0, 0, 128, 128])
+    JNI.call_void(drawable, cls, "draw", "(Landroid/graphics/Canvas;)V", [canvas])
+    stream = JNI.new("java/io/ByteArrayOutputStream", "()V", [])
+    png = JNI.static_object("android/graphics/Bitmap$CompressFormat", "PNG", "Landroid/graphics/Bitmap$CompressFormat;")
+    JNI.call_bool(bitmap, "android/graphics/Bitmap", "compress",
+                  "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z", [png, 100, stream])
+    data = JNI.call(stream, "java/io/ByteArrayOutputStream", "toByteArray", "()[B", [])
+    line = JNI.call_static("android/util/Base64", "encodeToString", "([BI)Ljava/lang/String;", [data, 2])
+    return text_of(JNI, line)

@@ -1,0 +1,212 @@
+"""Control messages from the PC, all big-endian."""
+
+MAX_MESSAGE = 262144
+
+KEYCODE = 0
+TEXT = 1
+TOUCH = 2
+SCROLL = 3
+BACK_OR_SCREEN_ON = 4
+EXPAND_NOTIFICATIONS = 5
+EXPAND_SETTINGS = 6
+COLLAPSE_PANELS = 7
+GET_CLIPBOARD = 8
+SET_CLIPBOARD = 9
+DISPLAY_POWER = 10
+ROTATE = 11
+START_APP = 16
+RESET_VIDEO = 17
+VIDEO_SETTINGS = 100
+SYNC_FRAME = 101
+BITRATE = 102
+
+
+class Message:
+    kind: int
+    action: int
+    key: int
+    repeat: int
+    meta: int
+    pointer: int
+    x: int
+    y: int
+    width: int
+    height: int
+    pressure: float
+    action_button: int
+    buttons: int
+    horizontal: int       # scroll, signed 16-bit fixed point
+    vertical: int
+    text: str
+    sequence: int
+    flag: bool            # clipboard paste, display power
+    bitrate: int
+    max_size: int
+    fps: int
+
+    def __init__(self, kind: int):
+        self.kind = kind
+        self.action = 0
+        self.key = 0
+        self.repeat = 0
+        self.meta = 0
+        self.pointer = 0
+        self.x = 0
+        self.y = 0
+        self.width = 0
+        self.height = 0
+        self.pressure = 0.0
+        self.action_button = 0
+        self.buttons = 0
+        self.horizontal = 0
+        self.vertical = 0
+        self.text = ""
+        self.sequence = 0
+        self.flag = False
+        self.bitrate = 0
+        self.max_size = 0
+        self.fps = 0
+
+
+class Incoming:
+    """Bytes received and not yet parsed."""
+    data: list[u8]
+    start: int
+
+    def __init__(self):
+        self.data = []
+        self.start = 0
+
+    def add(self, byte: int) -> None:
+        self.data.append(u8(byte))
+
+    def size(self) -> int:
+        return len(self.data) - self.start
+
+    def compact(self) -> None:
+        if self.start == 0:
+            return
+        rest: list[u8] = []
+        for i in range(self.start, len(self.data)):
+            byte = self.data[i]
+            rest.append(byte)
+        self.data = rest
+        self.start = 0
+
+    def u(self, at: int, count: int) -> int:
+        """`count` bytes at offset `at` from the parse position, unsigned (count < 8)."""
+        value = 0
+        for i in range(count):
+            byte = self.data[self.start + at + i]
+            value = (value << 8) | int(byte)
+        return value
+
+    def signed(self, at: int, count: int) -> int:
+        value = self.u(at, count)
+        top = 1 << (count * 8 - 1)
+        return value - top * 2 if value >= top else value
+
+    def long(self, at: int) -> int:
+        """A signed 64-bit value."""
+        high = self.signed(at, 4)
+        low = self.u(at + 4, 4)
+        return high * 4294967296 + low
+
+    def string(self, at: int, count: int) -> str:
+        raw: list[u8] = []
+        for i in range(count):
+            byte = self.data[self.start + at + i]
+            raw.append(byte)
+        return raw.decode_utf8()
+
+
+_FIXED = {0: 14, 2: 32, 3: 21, 4: 2, 5: 1, 6: 1, 7: 1, 8: 2, 10: 2, 11: 1,
+          15: 1, 17: 1, 18: 2, 19: 1, 20: 1, 21: 5, 100: 9, 101: 1, 102: 5}
+
+
+def _needed(stream: Incoming, kind: int) -> int:
+    """Total bytes of the message at the parse position; 0 = not known yet."""
+    have = stream.size()
+    if kind in _FIXED:
+        return _FIXED[kind]
+    if kind == TEXT:
+        return 5 + stream.u(1, 4) if have >= 5 else 0
+    if kind == SET_CLIPBOARD:
+        return 14 + stream.u(10, 4) if have >= 14 else 0
+    if kind == 22:                                   # scan file: u32 len
+        return 5 + stream.u(1, 4) if have >= 5 else 0
+    if kind == 16:
+        return 2 + stream.u(1, 1) if have >= 2 else 0
+    if kind == 12:                                   # UHID create
+        if have < 8:
+            return 0
+        name = stream.u(7, 1)
+        if have < 10 + name:
+            return 0
+        return 10 + name + stream.u(8 + name, 2)
+    if kind == 13:
+        return 5 + stream.u(3, 2) if have >= 5 else 0
+    if kind == 14:
+        return 3
+    raise ValueError("unknown control message type " + str(kind))
+
+
+def next_message(stream: Incoming) -> tuple[bool, Message]:
+    """The next complete message; (False, _) until more bytes arrive.
+    Raises ValueError on an unknown type or an oversized message."""
+    none = Message(-1)
+    if stream.size() < 1:
+        return (False, none)
+    kind = stream.u(0, 1)
+    size = _needed(stream, kind)
+    if size > MAX_MESSAGE:
+        raise ValueError("control message too long")
+    if size == 0 or stream.size() < size:
+        return (False, none)
+    m = Message(kind)
+    if kind == KEYCODE:
+        m.action = stream.u(1, 1)
+        m.key = stream.signed(2, 4)
+        m.repeat = stream.signed(6, 4)
+        m.meta = stream.signed(10, 4)
+    elif kind == TEXT:
+        m.text = stream.string(5, size - 5)
+    elif kind == TOUCH:
+        m.action = stream.u(1, 1)
+        m.pointer = stream.long(2)
+        m.x = stream.signed(10, 4)
+        m.y = stream.signed(14, 4)
+        m.width = stream.u(18, 2)
+        m.height = stream.u(20, 2)
+        raw = stream.u(22, 2)
+        m.pressure = 1.0 if raw == 65535 else float(raw) / 65536.0
+        m.action_button = stream.signed(24, 4)
+        m.buttons = stream.signed(28, 4)
+    elif kind == SCROLL:
+        m.x = stream.signed(1, 4)
+        m.y = stream.signed(5, 4)
+        m.width = stream.u(9, 2)
+        m.height = stream.u(11, 2)
+        m.horizontal = stream.signed(13, 2)
+        m.vertical = stream.signed(15, 2)
+        m.buttons = stream.signed(17, 4)
+    elif kind == BACK_OR_SCREEN_ON:
+        m.action = stream.u(1, 1)
+    elif kind == GET_CLIPBOARD:
+        m.key = stream.u(1, 1)
+    elif kind == SET_CLIPBOARD:
+        m.sequence = stream.long(1)
+        m.flag = stream.u(9, 1) != 0
+        m.text = stream.string(14, size - 14)
+    elif kind == DISPLAY_POWER:
+        m.flag = stream.u(1, 1) != 0
+    elif kind == START_APP:
+        m.text = stream.string(2, size - 2)
+    elif kind == VIDEO_SETTINGS:
+        m.max_size = stream.u(1, 2)
+        m.bitrate = stream.signed(3, 4)
+        m.fps = stream.u(7, 2)
+    elif kind == BITRATE:
+        m.bitrate = stream.signed(1, 4)
+    stream.start += size
+    return (True, m)

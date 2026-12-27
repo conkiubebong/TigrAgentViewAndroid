@@ -1,0 +1,148 @@
+"""Turns single touch messages into Android motion events: the pointer list,
+multi-touch actions and the mouse button sequence."""
+
+DOWN = 0
+UP = 1
+MOVE = 2
+CANCEL = 3
+POINTER_DOWN = 5
+POINTER_UP = 6
+HOVER_MOVE = 7
+SCROLL_ACTION = 8
+BUTTON_PRESS = 11
+BUTTON_RELEASE = 12
+
+FINGER = 1
+MOUSE = 3
+TOUCHSCREEN_SOURCE = 4098
+MOUSE_SOURCE = 8194
+
+_MAX_POINTERS = 10
+
+
+class Pointer:
+    client: int
+    local: int          # the Android pointer id
+    x: float
+    y: float
+    pressure: float
+    up: bool
+    tool: int
+
+    def __init__(self, client: int, local: int):
+        self.client = client
+        self.local = local
+        self.x = 0.0
+        self.y = 0.0
+        self.pressure = 0.0
+        self.up = False
+        self.tool = FINGER
+
+
+class Motion:
+    """One MotionEvent to inject."""
+    action: int
+    source: int
+    buttons: int
+    action_button: int       # 0 = do not set
+    down_time: int
+    pointers: list[Pointer]
+
+    def __init__(self, action: int, source: int, buttons: int, action_button: int, down_time: int, pointers: list[Pointer]):
+        self.action = action
+        self.source = source
+        self.buttons = buttons
+        self.action_button = action_button
+        self.down_time = down_time
+        self.pointers = pointers
+
+
+class Pointers:
+    active: list[Pointer]
+    down_time: int
+    source: int
+
+    def __init__(self):
+        self.active = []
+        self.down_time = 0
+        self.source = TOUCHSCREEN_SOURCE
+
+    def _find(self, client: int) -> int:
+        for i in range(len(self.active)):
+            pointer = self.active[i]
+            if pointer.client == client:
+                return i
+        return -1
+
+    def _free_id(self) -> int:
+        for candidate in range(_MAX_POINTERS):
+            used = False
+            for pointer in self.active:
+                if pointer.local == candidate:
+                    used = True
+            if not used:
+                return candidate
+        return -1
+
+    def touch(self, client: int, action: int, x: float, y: float, pressure: float,
+              action_button: int, buttons: int, now: int) -> list[Motion]:
+        """The events one message stands for; empty when there is no room."""
+        index = self._find(client)
+        if index < 0:
+            free = self._free_id()
+            if free < 0:
+                return []
+            self.active.append(Pointer(client, free))
+            index = len(self.active) - 1
+        pointer = self.active[index]
+        pointer.x = x
+        pointer.y = y
+        pointer.pressure = pressure
+        mouse = client == -1 and (action == HOVER_MOVE or ((action_button | buttons) & -2) != 0)
+        if mouse:
+            source = MOUSE_SOURCE
+            pointer.tool = MOUSE
+            pointer.up = buttons == 0
+        else:
+            source = TOUCHSCREEN_SOURCE
+            pointer.tool = FINGER
+            pointer.up = action == UP
+            buttons = 0
+        self.source = source
+        shot: list[Pointer] = []
+        kept: list[Pointer] = []
+        for item in self.active:
+            shot.append(item)
+            if not item.up:
+                kept.append(item)
+        self.active = kept
+        converted = False
+        if len(shot) == 1:
+            if action == DOWN:
+                self.down_time = now
+        elif action == DOWN:
+            action = POINTER_DOWN | (index << 8)
+            converted = True
+        elif action == UP:
+            action = POINTER_UP | (index << 8)
+            converted = True
+        out: list[Motion] = []
+        if mouse and not converted and action == DOWN:
+            if action_button == buttons:
+                out.append(Motion(DOWN, source, buttons, 0, self.down_time, shot))
+            out.append(Motion(BUTTON_PRESS, source, buttons, action_button, self.down_time, shot))
+        elif mouse and not converted and action == UP:
+            out.append(Motion(BUTTON_RELEASE, source, buttons, action_button, self.down_time, shot))
+            if buttons == 0:
+                out.append(Motion(UP, source, buttons, 0, self.down_time, shot))
+        else:
+            out.append(Motion(action, source, buttons, 0, self.down_time, shot))
+        return out
+
+    def cancel_all(self) -> list[Motion]:
+        """For a controller that went away with fingers down."""
+        if len(self.active) == 0:
+            return []
+        event = Motion(CANCEL, self.source, 0, 0, self.down_time, self.active)
+        self.active = []
+        return [event]

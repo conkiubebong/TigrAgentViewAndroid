@@ -1,0 +1,105 @@
+"""The encoded video size: the display's aspect ratio first, on the encoder's
+alignment, no larger than asked."""
+
+GOOD_ERROR = 0.008
+_SHRINK = 0.92
+
+
+class Candidate:
+    width: int
+    height: int
+    error: float
+
+    def __init__(self, width: int, height: int, error: float):
+        self.width = width
+        self.height = height
+        self.error = error
+
+
+class Limits:
+    """What the encoder allows: `major_*` bounds the longer side."""
+    align: int
+    major_lower: int
+    major_upper: int
+    minor_lower: int
+    min_short_side: int
+
+    def __init__(self, align: int, major_lower: int, major_upper: int, minor_lower: int, min_short_side: int):
+        self.align = align
+        self.major_lower = major_lower
+        self.major_upper = major_upper
+        self.minor_lower = minor_lower
+        self.min_short_side = min_short_side
+
+
+def _down(value: int, align: int) -> int:
+    return value // align * align
+
+
+def _up(value: int, align: int) -> int:
+    return (value + align - 1) // align * align
+
+
+def _rounded(value: float) -> int:
+    return int(value + 0.5)
+
+
+def candidates(display_width: int, display_height: int, max_size: int, limits: Limits) -> tuple[list[Candidate], int]:
+    """Sizes to try in order. The first `count` of the second value are the
+    shrinking pass; the rest grow past the limit for encoders with a minimum
+    short side and only count when their error is good."""
+    a = limits.align
+    major = max(display_width, display_height)
+    minor = min(display_width, display_height)
+    portrait = display_height > display_width
+    limit = min(major, limits.major_upper)
+    if max_size > 0:
+        limit = min(limit, max_size)
+    min_major = max(a, _up(limits.major_lower, a))
+    min_minor = max(a, _up(limits.minor_lower, a))
+    if limits.min_short_side > 0:
+        min_minor = max(min_minor, _up(min(limits.min_short_side, minor), a))
+    top = _down(limit, a)
+    bottom = max(min_major, int(float(top) * _SHRINK + 0.999999))
+    ratio = float(minor) / float(major)
+    sizes: list[int] = []
+    big = top
+    while big >= bottom:
+        sizes.append(big)
+        big -= a
+    shrinking = len(sizes)
+    if limits.min_short_side > 0:
+        big = top + a
+        while big <= major:
+            sizes.append(big)
+            big += a
+    out: list[Candidate] = []
+    count = 0
+    for i in range(len(sizes)):
+        big = sizes[i]
+        small = (_rounded(float(big) * ratio) + a // 2) // a * a
+        if small > minor:
+            small = _down(minor, a)
+        if small < min_minor:
+            continue
+        error = float(small) / float(big) / ratio - 1.0
+        if error < 0.0:
+            error = -error
+        if portrait:
+            out.append(Candidate(small, big, error))
+        else:
+            out.append(Candidate(big, small, error))
+        if i < shrinking:
+            count += 1
+    return (out, count)
+
+
+FALLBACK_SIZES = [2560, 1920, 1600, 1280, 1024, 800]
+
+
+def smaller_max_size(failed: int) -> int:
+    """The next max_size to try after a size failed, 0 when none is left."""
+    for size in FALLBACK_SIZES:
+        if size < failed:
+            return size
+    return 0

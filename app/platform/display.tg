@@ -7,7 +7,7 @@ import mem
 import time
 from android.jni import Jni
 from find import Pixels
-from platform_jni import JNI
+from platform_jni import JNI, text_of
 
 _STUB = "android/hardware/display/IDisplayManager$Stub"
 _RGBA_8888 = 1
@@ -45,10 +45,64 @@ def display_size() -> DisplaySize:
                        JNI.get_int(info, cls, "rotation"), JNI.get_int(info, cls, "layerStack"))
 
 
+_CONTROL = "android/view/SurfaceControl"
+
+
+class VirtualScreen:
+    """A display mirroring screen 0 into a surface: a VirtualDisplay where
+    Android offers one to the shell, else a SurfaceControl token."""
+    virtual: int         # global references
+    token: int
+
+    def __init__(self):
+        self.virtual = 0
+        self.token = 0
+
+    def open(self, name: str, source: DisplaySize, width: int, height: int, surface: int) -> None:
+        self.close()
+        label = JNI.string(name)
+        try:
+            virtual = JNI.call_static("android/hardware/display/DisplayManager", "createVirtualDisplay",
+                                      "(Ljava/lang/String;IIILandroid/view/Surface;)Landroid/hardware/display/VirtualDisplay;",
+                                      [label, width, height, 0, surface])
+            self.virtual = JNI.global_ref(virtual)
+        except RuntimeError:
+            self._open_control(label, source, width, height, surface)
+
+    def _open_control(self, label: int, source: DisplaySize, width: int, height: int, surface: int) -> None:
+        # secure layers are capturable only before Android 12
+        release = sdk()
+        secure = release < 30
+        if release == 30:
+            codename = JNI.static_object("android/os/Build$VERSION", "CODENAME", "Ljava/lang/String;")
+            secure = text_of(JNI, codename) != "S"
+        token = JNI.call_static(_CONTROL, "createDisplay", "(Ljava/lang/String;Z)Landroid/os/IBinder;",
+                                [label, 1 if secure else 0])
+        self.token = JNI.global_ref(token)
+        shown = JNI.new("android/graphics/Rect", "(IIII)V", [0, 0, source.width, source.height])
+        target = JNI.new("android/graphics/Rect", "(IIII)V", [0, 0, width, height])
+        JNI.call_static_void(_CONTROL, "openTransaction", "()V", [])
+        try:
+            JNI.call_static_void(_CONTROL, "setDisplaySurface", "(Landroid/os/IBinder;Landroid/view/Surface;)V", [self.token, surface])
+            JNI.call_static_void(_CONTROL, "setDisplayProjection", "(Landroid/os/IBinder;ILandroid/graphics/Rect;Landroid/graphics/Rect;)V",
+                                 [self.token, 0, shown, target])
+            JNI.call_static_void(_CONTROL, "setDisplayLayerStack", "(Landroid/os/IBinder;I)V", [self.token, source.layer_stack])
+        finally:
+            JNI.call_static_void(_CONTROL, "closeTransaction", "()V", [])
+
+    def close(self) -> None:
+        if self.virtual != 0:
+            JNI.call_void(self.virtual, "android/hardware/display/VirtualDisplay", "release", "()V", [])
+            JNI.drop_global(self.virtual)
+            self.virtual = 0
+        if self.token != 0:
+            JNI.call_static_void(_CONTROL, "destroyDisplay", "(Landroid/os/IBinder;)V", [self.token])
+            JNI.drop_global(self.token)
+            self.token = 0
+
 class Mirror:
     reader: int          # global references
-    virtual: int
-    token: int
+    screen: VirtualScreen
     image: int
     buffer: int          # the ByteBuffer of the newest frame, until the local frame ends
     width: int
@@ -56,8 +110,7 @@ class Mirror:
 
     def __init__(self):
         self.reader = 0
-        self.virtual = 0
-        self.token = 0
+        self.screen = VirtualScreen()
         self.image = 0
         self.buffer = 0
         self.width = 0
@@ -68,14 +121,7 @@ class Mirror:
 
     def release(self) -> None:
         self._drop_image()
-        if self.virtual != 0:
-            JNI.call_void(self.virtual, "android/hardware/display/VirtualDisplay", "release", "()V", [])
-            JNI.drop_global(self.virtual)
-            self.virtual = 0
-        if self.token != 0:
-            JNI.call_static_void("android/view/SurfaceControl", "destroyDisplay", "(Landroid/os/IBinder;)V", [self.token])
-            JNI.drop_global(self.token)
-            self.token = 0
+        self.screen.close()
         if self.reader != 0:
             JNI.call_void(self.reader, "android/media/ImageReader", "close", "()V", [])
             JNI.drop_global(self.reader)
@@ -94,30 +140,7 @@ class Mirror:
         self.width = size.width
         self.height = size.height
         surface = JNI.call(self.reader, "android/media/ImageReader", "getSurface", "()Landroid/view/Surface;", [])
-        name = JNI.string("daomai")
-        if sdk() >= 34:
-            virtual = JNI.call_static("android/hardware/display/DisplayManager", "createVirtualDisplay",
-                                      "(Ljava/lang/String;IIILandroid/view/Surface;)Landroid/hardware/display/VirtualDisplay;",
-                                      [name, size.width, size.height, 0, surface])
-            self.virtual = JNI.global_ref(virtual)
-        else:
-            self._open_surface_control(size, surface, name)
-
-    def _open_surface_control(self, size: DisplaySize, surface: int, name: int) -> None:
-        control = "android/view/SurfaceControl"
-        # secure layers are capturable only before Android 12
-        secure = 1 if sdk() <= 30 else 0
-        token = JNI.call_static(control, "createDisplay", "(Ljava/lang/String;Z)Landroid/os/IBinder;", [name, secure])
-        self.token = JNI.global_ref(token)
-        rect = JNI.new("android/graphics/Rect", "(IIII)V", [0, 0, size.width, size.height])
-        JNI.call_static_void(control, "openTransaction", "()V", [])
-        try:
-            JNI.call_static_void(control, "setDisplaySurface", "(Landroid/os/IBinder;Landroid/view/Surface;)V", [self.token, surface])
-            JNI.call_static_void(control, "setDisplayProjection", "(Landroid/os/IBinder;ILandroid/graphics/Rect;Landroid/graphics/Rect;)V",
-                                 [self.token, 0, rect, rect])
-            JNI.call_static_void(control, "setDisplayLayerStack", "(Landroid/os/IBinder;I)V", [self.token, size.layer_stack])
-        finally:
-            JNI.call_static_void(control, "closeTransaction", "()V", [])
+        self.screen.open("daomai", size, size.width, size.height, surface)
 
     def frame(self) -> Pixels:
         """The newest picture of the screen; valid until the next call."""

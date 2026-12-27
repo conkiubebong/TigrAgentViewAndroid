@@ -1,0 +1,86 @@
+"""Video server logic that needs no phone."""
+
+from scr_options import *
+from scr_pointers import *
+from scr_protocol import *
+from scr_size import *
+
+
+def check(name: str, ok: bool) -> None:
+    print(("PASS " if ok else "FAIL ") + name)
+
+
+def feed(stream: Incoming, values: list[int]) -> None:
+    for value in values:
+        stream.add(value)
+
+
+def be(value: int, count: int) -> list[int]:
+    out: list[int] = []
+    for i in range(count):
+        out.append((value >> ((count - 1 - i) * 8)) & 255)
+    return out
+
+
+def run() -> None:
+    args: list[str] = ["scid=0000abcd", "pc=12345678", "tunnel_forward=true", "audio=false", "max_size=1024",
+                       "video_bit_rate=4000000", "video_codec_options=profile:int=1,repeat-previous-frame-after:long=100000"]
+    o = parse_options(args)
+    check("options", o.socket_name() == "scrcpy_0000abcd" and o.tunnel_forward and not o.audio and o.max_size == 1024)
+    check("unknown", len(o.unknown) == 1 and len(o.video_codec_options) == 2)
+    second = o.video_codec_options[1]
+    check("codec option", second.key == "repeat-previous-frame-after" and second.kind == "long" and second.value == "100000")
+
+    limits = Limits(16, 0, 4096, 0, 0)
+    found, count = candidates(1080, 2340, 1024, limits)
+    good = Candidate(0, 0, 9.0)
+    for c in found:
+        if good.width == 0 and c.error <= GOOD_ERROR:
+            good = c
+    print("     size " + str(good.width) + "x" + str(good.height))
+    check("portrait size", good.width % 16 == 0 and good.height % 16 == 0 and good.height <= 1024 and good.width < good.height)
+    check("fallback sizes", smaller_max_size(2340) == 1920 and smaller_max_size(800) == 0)
+
+    stream = Incoming()
+    message = [2, 0] + be(-1 + (1 << 32), 4) + be(4294967294, 4) + be(540, 4) + be(1200, 4) + be(1080, 2) + be(2340, 2)
+    feed(stream, message)
+    ok, m = next_message(stream)
+    check("partial", not ok)
+    feed(stream, be(65535, 2) + be(0, 4) + be(0, 4))
+    ok, m = next_message(stream)
+    check("touch", ok and m.kind == TOUCH and m.pointer == -2 and m.x == 540 and m.pressure == 1.0)
+    feed(stream, [9] + be(0, 4) + be(7, 4) + [1] + be(3, 4) + [104, 195, 160])
+    ok, m = next_message(stream)
+    check("clipboard", ok and m.sequence == 7 and m.flag and m.text == "hà")
+    feed(stream, [100] + be(720, 2) + be(2000000, 4) + be(30, 2) + [101])
+    ok, m = next_message(stream)
+    ok2, n = next_message(stream)
+    check("fork messages", ok and ok2 and m.max_size == 720 and m.fps == 30 and n.kind == SYNC_FRAME and stream.size() == 0)
+    stream.compact()
+    feed(stream, [99])
+    refused = False
+    try:
+        next_message(stream)
+    except ValueError:
+        refused = True
+    check("unknown type", refused)
+
+    p = Pointers()
+    one = p.touch(-2, DOWN, 1.0, 1.0, 1.0, 0, 0, 100)
+    two = p.touch(5, DOWN, 2.0, 2.0, 1.0, 0, 0, 105)
+    first = one[0]
+    added = two[0]
+    check("multi down", first.action == DOWN and added.action == (POINTER_DOWN | 256) and added.down_time == 100)
+    lifted = p.touch(-2, UP, 1.0, 1.0, 0.0, 0, 0, 110)
+    gone = lifted[0]
+    check("multi up", gone.action == POINTER_UP and len(gone.pointers) == 2 and len(p.active) == 1)
+    last = p.touch(5, UP, 2.0, 2.0, 0.0, 0, 0, 120)
+    check("last up", last[0].action == UP and len(p.active) == 0)
+    press = p.touch(-1, DOWN, 3.0, 3.0, 1.0, 1 << 1, 1 << 1, 200)
+    second_event = press[1]
+    check("mouse press", len(press) == 2 and second_event.action == BUTTON_PRESS and second_event.action_button == 2)
+    release = p.touch(-1, UP, 3.0, 3.0, 0.0, 1 << 1, 0, 210)
+    check("mouse release", len(release) == 2 and release[1].action == UP)
+
+
+run()

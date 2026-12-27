@@ -5,6 +5,7 @@ import time
 from android.jni import Jni
 from display import sdk
 from platform_jni import JNI, java_string, text_of
+from shell_context import shell_context
 
 _CONTEXT = "android/content/Context"
 _MANAGER = "android/content/pm/PackageManager"
@@ -12,14 +13,6 @@ _INSTALLER = "android/content/pm/PackageInstaller"
 _SESSION = "android/content/pm/PackageInstaller$Session"
 _PARAMS = "android/content/pm/PackageInstaller$SessionParams"
 _INFO = "android/content/pm/PackageInfo"
-
-
-def _shell_context() -> int:
-    """A Context whose package matches the shell uid this process runs as."""
-    thread = JNI.call_static("android/app/ActivityThread", "systemMain", "()Landroid/app/ActivityThread;", [])
-    system = JNI.call(thread, "android/app/ActivityThread", "getSystemContext", "()Landroid/app/ContextImpl;", [])
-    return JNI.call(system, _CONTEXT, "createPackageContext", "(Ljava/lang/String;I)Landroid/content/Context;",
-                    [java_string(JNI, "com.android.shell"), 0])
 
 
 class Installed:
@@ -77,7 +70,7 @@ def install(paths: list[str]) -> str:
 
 
 def _install(paths: list[str]) -> str:
-    context = _shell_context()
+    context = shell_context()
     manager = JNI.call(context, _CONTEXT, "getPackageManager", "()L" + _MANAGER + ";", [])
     installer = JNI.call(manager, _MANAGER, "getPackageInstaller", "()L" + _INSTALLER + ";", [])
     package = ""
