@@ -1,0 +1,379 @@
+"""Installing what the user picked: an APK, or a bundle of splits. The app has
+one thread, so the work is cut into slices posted to the main looper."""
+
+import time
+from android.log import log_error
+from app.core.install.splits import base_name, select_splits
+from app.platform.android.base.platform_jni import JNI, java_string, text_of
+from app.platform.android.components.widgets import CONTEXT, PACKAGE, toast
+
+_MANAGER = "android/content/pm/PackageManager"
+_INSTALLER = "android/content/pm/PackageInstaller"
+_SESSION = "android/content/pm/PackageInstaller$Session"
+_PARAMS = "android/content/pm/PackageInstaller$SessionParams"
+_FILE = "java/io/File"
+_ZIP = "java/util/zip/ZipFile"
+_ENTRY = "java/util/zip/ZipEntry"
+_INPUT = "java/io/InputStream"
+_OUTPUT = "java/io/OutputStream"
+
+RESULT_ACTION = "com.daomai.agent.INSTALL_RESULT"
+
+_IDLE = 0
+_COPY = 1             # the picked document into the cache
+_ALLOW = 2            # waiting for "install unknown apps"
+_EXTRACT = 3
+_SESSION_OPEN = 4
+_WRITE = 5
+_COMMIT = 6
+_OBB = 7
+
+
+def _file(path: str) -> int:
+    return JNI.new(_FILE, "(Ljava/lang/String;)V", [java_string(JNI, path)])
+
+
+def _path(file: int) -> str:
+    return text_of(JNI, JNI.call(file, _FILE, "getAbsolutePath", "()Ljava/lang/String;", []))
+
+
+def _wipe(file: int, depth: int) -> None:
+    JNI.push_frame()
+    try:
+        children = JNI.call(file, _FILE, "listFiles", "()[Ljava/io/File;", [])
+        if children != 0 and depth < 4:
+            for i in range(JNI.array_length(children)):
+                child = JNI.element(children, i)
+                _wipe(child, depth + 1)
+                JNI.call_bool(child, _FILE, "delete", "()Z", [])
+                JNI.drop_local(child)
+    finally:
+        JNI.pop_frame()
+
+
+class InstallJob:
+    stage: int
+    activity: int             # global references; 0 when absent
+    source: int               # the stream being copied
+    target: int
+    session: int
+    zip: int
+    entries: int
+    buffer: int
+    handler: int
+    cache: str
+    picked: str
+    apks: list[str]
+    obbs: list[str]
+    names: list[str]          # taken in the split directory
+    index: int
+    package: str
+    copied: int
+
+    def __init__(self):
+        self.stage = _IDLE
+        self.activity = 0
+        self.source = 0
+        self.target = 0
+        self.session = 0
+        self.zip = 0
+        self.entries = 0
+        self.buffer = 0
+        self.handler = 0
+        self.cache = ""
+        self.picked = ""
+        self.apks = []
+        self.obbs = []
+        self.names = []
+        self.index = 0
+        self.package = ""
+        self.copied = 0
+
+    def attach(self, activity: int) -> None:
+        """The activity to show messages with; a new one replaces the old."""
+        if self.activity != 0:
+            JNI.drop_global(self.activity)
+        self.activity = JNI.global_ref(activity)
+
+    # ── plumbing ────────────────────────────────────────────────────────
+
+    def _post(self) -> None:
+        if self.handler == 0:
+            looper = JNI.call_static("android/os/Looper", "getMainLooper", "()Landroid/os/Looper;", [])
+            self.handler = JNI.global_ref(JNI.new("android/os/Handler", "(Landroid/os/Looper;)V", [looper]))
+        step = JNI.new(PACKAGE + "InstallStep", "()V", [])
+        JNI.call_bool(self.handler, "android/os/Handler", "post", "(Ljava/lang/Runnable;)Z", [step])
+
+    def _open_copy(self, source: int, target: int) -> None:
+        self.source = JNI.global_ref(source)
+        self.target = JNI.global_ref(target)
+
+    def _pump(self) -> bool:
+        """One block from source to target; False at the end (streams closed)."""
+        got = JNI.call_int(self.source, _INPUT, "read", "([B)I", [self.buffer])
+        if got < 0:
+            if self.stage == _WRITE:
+                JNI.call_void(self.session, _SESSION, "fsync", "(Ljava/io/OutputStream;)V", [self.target])
+            self._close_copy()
+            return False
+        JNI.call_void(self.target, _OUTPUT, "write", "([BII)V", [self.buffer, 0, got])
+        return True
+
+    def _close_copy(self) -> None:
+        if self.source != 0:
+            JNI.call_void(self.source, _INPUT, "close", "()V", [])
+            JNI.drop_global(self.source)
+            self.source = 0
+        if self.target != 0:
+            JNI.call_void(self.target, _OUTPUT, "close", "()V", [])
+            JNI.drop_global(self.target)
+            self.target = 0
+
+    def _reset(self) -> None:
+        try:
+            self._close_copy()
+            if self.session != 0:
+                if self.stage != _OBB:
+                    JNI.call_void(self.session, _SESSION, "abandon", "()V", [])
+                JNI.drop_global(self.session)
+            if self.zip != 0:
+                JNI.call_void(self.zip, _ZIP, "close", "()V", [])
+                JNI.drop_global(self.zip)
+            if self.entries != 0:
+                JNI.drop_global(self.entries)
+        except RuntimeError as error:
+            log_error("install cleanup: " + str(error))
+        self.session = 0
+        self.zip = 0
+        self.entries = 0
+        self.stage = _IDLE
+
+    def fail(self, why: str) -> None:
+        log_error("install: " + why)
+        self._reset()
+        toast(self.activity, "Cài đặt lỗi: " + why)
+
+    # ── start ───────────────────────────────────────────────────────────
+
+    def start(self, uri: int, name: str) -> None:
+        if self.stage != _IDLE and self.stage != _ALLOW:
+            toast(self.activity, "Đang cài một gói khác")
+            return
+        self._reset()
+        if self.buffer == 0:
+            self.buffer = JNI.global_ref(JNI.new_bytes(65536))
+        dir = JNI.call(self.activity, CONTEXT, "getCacheDir", "()Ljava/io/File;", [])
+        self.cache = _path(dir)
+        _wipe(dir, 0)
+        self.picked = self.cache + ("/daomai_user_install.apk" if name.lower().endswith(".apk") else "/daomai_user_install.bundle")
+        resolver = JNI.call(self.activity, CONTEXT, "getContentResolver", "()Landroid/content/ContentResolver;", [])
+        source = JNI.call(resolver, "android/content/ContentResolver", "openInputStream", "(Landroid/net/Uri;)Ljava/io/InputStream;", [uri])
+        if source == 0:
+            raise RuntimeError("không đọc được file")
+        self._open_copy(source, JNI.new("java/io/FileOutputStream", "(Ljava/lang/String;)V", [java_string(JNI, self.picked)]))
+        self.stage = _COPY
+        toast(self.activity, "Đang đọc " + name)
+        self._post()
+
+    def resume(self) -> None:
+        """Back from the settings page: go on if installing is now allowed."""
+        if self.stage == _ALLOW and self._allowed():
+            self._unpack()
+            self._post()
+
+    def _allowed(self) -> bool:
+        manager = JNI.call(self.activity, CONTEXT, "getPackageManager", "()L" + _MANAGER + ";", [])
+        return JNI.call_bool(manager, _MANAGER, "canRequestPackageInstalls", "()Z", [])
+
+    def _own_package(self) -> str:
+        return text_of(JNI, JNI.call(self.activity, CONTEXT, "getPackageName", "()Ljava/lang/String;", []))
+
+    def _ask_permission(self) -> None:
+        toast(self.activity, "Hãy bật quyền cài ứng dụng không rõ nguồn cho DaoMaiAgent")
+        uri = JNI.call_static("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;",
+                              [java_string(JNI, "package:" + self._own_package())])
+        intent = JNI.new("android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V",
+                         [java_string(JNI, "android.settings.MANAGE_UNKNOWN_APP_SOURCES"), uri])
+        JNI.call_void(self.activity, CONTEXT, "startActivity", "(Landroid/content/Intent;)V", [intent])
+
+    # ── stages ──────────────────────────────────────────────────────────
+
+    def _unpack(self) -> None:
+        self.apks = []
+        self.obbs = []
+        self.names = []
+        if self.picked.endswith(".apk"):
+            self.apks.append(self.picked)
+            self.stage = _SESSION_OPEN
+            return
+        JNI.call_bool(_file(self.cache + "/daomai_splits"), _FILE, "mkdirs", "()Z", [])
+        zip = JNI.new(_ZIP, "(Ljava/lang/String;)V", [java_string(JNI, self.picked)])
+        self.zip = JNI.global_ref(zip)
+        self.entries = JNI.global_ref(JNI.call(zip, _ZIP, "entries", "()Ljava/util/Enumeration;", []))
+        self.stage = _EXTRACT
+
+    def _unique(self, name: str) -> str:
+        out = name
+        number = 0
+        while out.lower() in self.names:
+            number += 1
+            dot = name.rfind(".")
+            out = name[0:dot] + "_" + str(number) + name[dot:len(name)]
+        self.names.append(out.lower())
+        return out
+
+    def _next_entry(self) -> None:
+        if not JNI.call_bool(self.entries, "java/util/Enumeration", "hasMoreElements", "()Z", []):
+            JNI.call_void(self.zip, _ZIP, "close", "()V", [])
+            JNI.drop_global(self.zip)
+            JNI.drop_global(self.entries)
+            self.zip = 0
+            self.entries = 0
+            if len(self.apks) == 0:
+                raise RuntimeError("gói không có APK")
+            self.stage = _SESSION_OPEN
+            return
+        entry = JNI.call(self.entries, "java/util/Enumeration", "nextElement", "()Ljava/lang/Object;", [])
+        name = text_of(JNI, JNI.call(entry, _ENTRY, "getName", "()Ljava/lang/String;", []))
+        lower = name.lower()
+        if lower.startswith("meta-inf/") or not (lower.endswith(".apk") or lower.endswith(".obb")):
+            return
+        out = self.cache + "/daomai_splits/" + self._unique(base_name(name))
+        source = JNI.call(self.zip, _ZIP, "getInputStream", "(Ljava/util/zip/ZipEntry;)Ljava/io/InputStream;", [entry])
+        self._open_copy(source, JNI.new("java/io/FileOutputStream", "(Ljava/lang/String;)V", [java_string(JNI, out)]))
+        if lower.endswith(".apk"):
+            self.apks.append(out)
+        else:
+            self.obbs.append(out)
+
+    def _choose(self) -> None:
+        build = "android/os/Build"
+        found = JNI.static_object(build, "SUPPORTED_ABIS", "[Ljava/lang/String;")
+        abis: list[str] = []
+        for i in range(JNI.array_length(found)):
+            abis.append(text_of(JNI, JNI.element(found, i)))
+        resources = JNI.call(self.activity, CONTEXT, "getResources", "()Landroid/content/res/Resources;", [])
+        metrics = JNI.call(resources, "android/content/res/Resources", "getDisplayMetrics", "()Landroid/util/DisplayMetrics;", [])
+        chosen: list[str] = []
+        for i in select_splits(self.apks, abis, JNI.get_int(metrics, "android/util/DisplayMetrics", "densityDpi")):
+            chosen.append(self.apks[i])
+        if len(chosen) > 0:
+            self.apks = chosen
+
+    def _open_session(self) -> None:
+        self._choose()
+        manager = JNI.call(self.activity, CONTEXT, "getPackageManager", "()L" + _MANAGER + ";", [])
+        self.package = ""
+        for path in self.apks:
+            info = JNI.call(manager, _MANAGER, "getPackageArchiveInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+                            [java_string(JNI, path), 0])
+            if info != 0:
+                self.package = text_of(JNI, JNI.object_field(info, "android/content/pm/PackageInfo", "packageName", "Ljava/lang/String;"))
+                break
+        installer = JNI.call(manager, _MANAGER, "getPackageInstaller", "()L" + _INSTALLER + ";", [])
+        params = JNI.new(_PARAMS, "(I)V", [1])
+        if self.package != "":
+            JNI.call_void(params, _PARAMS, "setAppPackageName", "(Ljava/lang/String;)V", [java_string(JNI, self.package)])
+        number = JNI.call_int(installer, _INSTALLER, "createSession", "(L" + _PARAMS + ";)I", [params])
+        self.session = JNI.global_ref(JNI.call(installer, _INSTALLER, "openSession", "(I)L" + _SESSION + ";", [number]))
+        self.copied = number
+        self.index = 0
+        self.stage = _WRITE
+
+    def _next_split(self) -> None:
+        if self.index >= len(self.apks):
+            self.stage = _COMMIT
+            return
+        file = _file(self.apks[self.index])
+        size = JNI.call_long(file, _FILE, "length", "()J", [])
+        target = JNI.call(self.session, _SESSION, "openWrite", "(Ljava/lang/String;JJ)Ljava/io/OutputStream;",
+                          [java_string(JNI, "s" + str(self.index) + ".apk"), 0, size])
+        self._open_copy(JNI.new("java/io/FileInputStream", "(Ljava/io/File;)V", [file]), target)
+        self.index += 1
+
+    def _commit(self) -> None:
+        intent = JNI.new("android/content/Intent", "(Ljava/lang/String;)V", [java_string(JNI, RESULT_ACTION)])
+        JNI.call(intent, "android/content/Intent", "setClassName", "(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;",
+                 [self.activity, java_string(JNI, "com.daomai.agent.MainActivity")])
+        JNI.call(intent, "android/content/Intent", "addFlags", "(I)Landroid/content/Intent;", [536870912 | 67108864])
+        # mutable: the installer writes the status and the confirmation into it
+        flags = 134217728                                    # FLAG_UPDATE_CURRENT
+        if JNI.static_int("android/os/Build$VERSION", "SDK_INT") >= 31:
+            flags |= 33554432                                # FLAG_MUTABLE
+        # Android 14 blocks the confirmation screen unless the creator of the
+        # pending intent allows it to start an activity
+        options = 0
+        if JNI.static_int("android/os/Build$VERSION", "SDK_INT") >= 34:
+            basic = JNI.call_static("android/app/ActivityOptions", "makeBasic", "()Landroid/app/ActivityOptions;", [])
+            JNI.call(basic, "android/app/ActivityOptions", "setPendingIntentCreatorBackgroundActivityStartMode",
+                     "(I)Landroid/app/ActivityOptions;", [1])
+            options = JNI.call(basic, "android/app/ActivityOptions", "toBundle", "()Landroid/os/Bundle;", [])
+        pending = JNI.call_static("android/app/PendingIntent", "getActivity",
+                                  "(Landroid/content/Context;ILandroid/content/Intent;ILandroid/os/Bundle;)Landroid/app/PendingIntent;",
+                                  [self.activity, self.copied, intent, flags, options])
+        sender = JNI.call(pending, "android/app/PendingIntent", "getIntentSender", "()Landroid/content/IntentSender;", [])
+        JNI.call_void(self.session, _SESSION, "commit", "(Landroid/content/IntentSender;)V", [sender])
+        JNI.call_void(self.session, _SESSION, "close", "()V", [])
+        toast(self.activity, "Đã gửi " + str(len(self.apks)) + " gói, chờ Android xác nhận…")
+        self.index = 0
+        self.stage = _OBB
+
+    def _next_obb(self) -> None:
+        if self.index >= len(self.obbs) or self.package == "":
+            self._reset()
+            return
+        root = JNI.call_static("android/os/Environment", "getExternalStorageDirectory", "()Ljava/io/File;", [])
+        folder = _path(root) + "/Android/obb/" + self.package
+        dir = _file(folder)
+        if not JNI.call_bool(dir, _FILE, "isDirectory", "()Z", []) and not JNI.call_bool(dir, _FILE, "mkdirs", "()Z", []):
+            toast(self.activity, "OBB: hãy đặt tay vào Android/obb/" + self.package)
+            self._reset()
+            return
+        path = self.obbs[self.index]
+        self.index += 1
+        source = JNI.new("java/io/FileInputStream", "(Ljava/lang/String;)V", [java_string(JNI, path)])
+        try:
+            target = JNI.new("java/io/FileOutputStream", "(Ljava/lang/String;)V", [java_string(JNI, folder + "/" + base_name(path))])
+        except RuntimeError:
+            toast(self.activity, "OBB không chép được (thiếu quyền 'Toàn bộ tệp'): đặt tay vào Android/obb/" + self.package)
+            self._reset()
+            return
+        self._open_copy(source, target)
+
+    def _advance(self) -> None:
+        if self.source != 0:
+            if not self._pump() and self.stage == _COPY:
+                if self._allowed():
+                    self._unpack()
+                else:
+                    self.stage = _ALLOW
+                    self._ask_permission()
+        elif self.stage == _EXTRACT:
+            self._next_entry()
+        elif self.stage == _SESSION_OPEN:
+            self._open_session()
+        elif self.stage == _WRITE:
+            self._next_split()
+        elif self.stage == _COMMIT:
+            self._commit()
+        elif self.stage == _OBB:
+            self._next_obb()
+
+    def slice(self) -> None:
+        """Up to 30 ms of work, then the looper gets the thread back."""
+        end = time.time() + 0.03
+        try:
+            while self.stage != _IDLE and self.stage != _ALLOW and time.time() < end:
+                JNI.push_frame()
+                try:
+                    self._advance()
+                finally:
+                    JNI.pop_frame()
+        except RuntimeError as error:
+            self.fail(str(error))
+            return
+        if self.stage != _IDLE and self.stage != _ALLOW:
+            self._post()
+
+
+JOB = InstallJob()

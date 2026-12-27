@@ -1,0 +1,109 @@
+"""The few Android views the app's screen is built from, made in code."""
+
+from android.jni import jfloat
+from app.platform.android.base.platform_jni import JNI, java_string
+
+PACKAGE = "com/daomai/agent/"
+CONTEXT = "android/content/Context"
+VIEW = "android/view/View"
+TEXT_VIEW = "android/widget/TextView"
+LINEAR = "android/widget/LinearLayout"
+_PARAMS = "android/widget/LinearLayout$LayoutParams"
+_DRAWABLE = "android/graphics/drawable/GradientDrawable"
+
+MATCH = -1
+WRAP = -2
+CENTER = 17
+CENTER_HORIZONTAL = 1
+CENTER_VERTICAL = 16
+END = 8388613
+GONE = 8
+VISIBLE = 0
+
+
+def color(argb: int) -> int:
+    """0xAARRGGBB as the signed int Java wants."""
+    return argb - 4294967296 if argb > 2147483647 else argb
+
+
+def toast(context: int, text: str) -> None:
+    made = JNI.call_static("android/widget/Toast", "makeText",
+                           "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;",
+                           [context, java_string(JNI, text), 1])
+    JNI.call_void(made, "android/widget/Toast", "show", "()V", [])
+
+
+class Screen:
+    """Builds views for one activity."""
+    context: int
+    density: int              # dots per inch
+
+    def __init__(self, context: int):
+        self.context = context
+        resources = JNI.call(context, CONTEXT, "getResources", "()Landroid/content/res/Resources;", [])
+        metrics = JNI.call(resources, "android/content/res/Resources", "getDisplayMetrics", "()Landroid/util/DisplayMetrics;", [])
+        self.density = JNI.get_int(metrics, "android/util/DisplayMetrics", "densityDpi")
+
+    def dp(self, value: int) -> int:
+        return value * self.density // 160
+
+    def view(self, cls: str) -> int:
+        return JNI.new(cls, "(Landroid/content/Context;)V", [self.context])
+
+    def add(self, parent: int, child: int) -> None:
+        JNI.call_void(parent, "android/view/ViewGroup", "addView", "(Landroid/view/View;)V", [child])
+
+    def column(self) -> int:
+        out = self.view(LINEAR)
+        JNI.call_void(out, LINEAR, "setOrientation", "(I)V", [1])
+        return out
+
+    def place(self, view: int, width: int, height: int, top: int = 0, gravity: int = -1, weight: int = 0) -> None:
+        params = JNI.new(_PARAMS, "(IIF)V", [width, height, jfloat(float(weight))])
+        if top > 0:
+            JNI.call_void(params, "android/view/ViewGroup$MarginLayoutParams", "setMargins", "(IIII)V", [0, top, 0, 0])
+        if gravity >= 0:
+            JNI.set_int(params, _PARAMS, "gravity", gravity)
+        JNI.call_void(view, VIEW, "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V", [params])
+
+    def pad(self, view: int, left: int, top: int, right: int, bottom: int) -> None:
+        JNI.call_void(view, VIEW, "setPadding", "(IIII)V", [self.dp(left), self.dp(top), self.dp(right), self.dp(bottom)])
+
+    def box(self, view: int, fill: int, radius: int, stroke: int = 0) -> None:
+        """A rounded background; `stroke` 0 draws no outline."""
+        shape = JNI.new(_DRAWABLE, "()V", [])
+        JNI.call_void(shape, _DRAWABLE, "setColor", "(I)V", [color(fill)])
+        JNI.call_void(shape, _DRAWABLE, "setCornerRadius", "(F)V", [jfloat(float(self.dp(radius)))])
+        if stroke != 0:
+            JNI.call_void(shape, _DRAWABLE, "setStroke", "(II)V", [self.dp(1), color(stroke)])
+        JNI.call_void(view, VIEW, "setBackground", "(Landroid/graphics/drawable/Drawable;)V", [shape])
+
+    def set_text(self, view: int, text: str) -> None:
+        JNI.call_void(view, TEXT_VIEW, "setText", "(Ljava/lang/CharSequence;)V", [java_string(JNI, text)])
+
+    def style(self, view: int, text: str, ink: int, sp: int, face: str) -> None:
+        """`face` is a Typeface constant: DEFAULT, DEFAULT_BOLD or MONOSPACE."""
+        self.set_text(view, text)
+        JNI.call_void(view, TEXT_VIEW, "setTextColor", "(I)V", [color(ink)])
+        JNI.call_void(view, TEXT_VIEW, "setTextSize", "(IF)V", [2, jfloat(float(sp))])
+        typeface = JNI.static_object("android/graphics/Typeface", face, "Landroid/graphics/Typeface;")
+        JNI.call_void(view, TEXT_VIEW, "setTypeface", "(Landroid/graphics/Typeface;)V", [typeface])
+
+    def text(self, text: str, ink: int, sp: int, face: str = "DEFAULT") -> int:
+        out = self.view(TEXT_VIEW)
+        self.style(out, text, ink, sp, face)
+        return out
+
+    def button(self, text: str, fill: int, radius: int, click: int) -> int:
+        out = self.view("android/widget/Button")
+        self.set_text(out, text)
+        JNI.call_void(out, TEXT_VIEW, "setAllCaps", "(Z)V", [0])
+        JNI.call_void(out, TEXT_VIEW, "setTextColor", "(I)V", [-1])
+        self.box(out, fill, radius)
+        self.on_click(out, click)
+        return out
+
+    def on_click(self, view: int, id: int) -> None:
+        listener = JNI.new(PACKAGE + "Click", "()V", [])
+        JNI.set_int(listener, PACKAGE + "Click", "id", id)
+        JNI.call_void(view, VIEW, "setOnClickListener", "(Landroid/view/View$OnClickListener;)V", [listener])

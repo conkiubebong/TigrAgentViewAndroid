@@ -1,0 +1,316 @@
+"""What the app shows when opened: a button that installs an APK or a bundle,
+and every adb command the APK understands, each with a Copy button."""
+
+from android.jni import jfloat
+from android.log import log_error
+from app.core.help.commands import commands
+from app.platform.android.base.platform_jni import JNI, java_string, register, text_of
+from app.platform.android.components.install_job import JOB, RESULT_ACTION
+from app.platform.android.components.widgets import CENTER, CENTER_HORIZONTAL, CENTER_VERTICAL, CONTEXT, END, GONE, MATCH, PACKAGE, Screen, TEXT_VIEW, VIEW, VISIBLE, WRAP, color, toast
+
+_ACTIVITY = "android/app/Activity"
+_INTENT = "android/content/Intent"
+_PICK = 71
+
+_BACKGROUND = 0xFFFFF8F8      # warm white
+_CARD = 0xFFFFFFFF
+_STROKE = 0xFFF0D7DA
+_TITLE = 0xFF1B1215
+_BODY = 0xFF70595C
+_CODE_BACKGROUND = 0xFFF6EDEE
+_CODE = 0xFF343A40
+_ACCENT = 0xFFD6081A
+_ACCENT_LIGHT = 0xFFE12A3A
+
+_OPEN_PACKAGE = 1
+_HEAD = 100                   # + card number
+_COPY = 200                   # + card number
+
+
+class Cards:
+    activity: int             # global reference of the screen being shown
+    details: list[int]
+    arrows: list[int]
+    opened: int               # -1: all closed
+
+    def __init__(self):
+        self.activity = 0
+        self.details = []
+        self.arrows = []
+        self.opened = -1
+
+    def clear(self) -> None:
+        for view in self.details:
+            JNI.drop_global(view)
+        for view in self.arrows:
+            JNI.drop_global(view)
+        self.details = []
+        self.arrows = []
+        self.opened = -1
+
+
+CARDS = Cards()
+
+
+def _header(screen: Screen) -> int:
+    box = screen.column()
+    JNI.call_void(box, VIEW, "setBackgroundColor", "(I)V", [-1])
+    screen.pad(box, 16, 18, 16, 14)
+    title = screen.text("DaoMai Agent", _ACCENT, 22, "DEFAULT_BOLD")
+    JNI.call_void(title, TEXT_VIEW, "setGravity", "(I)V", [CENTER])
+    screen.add(box, title)
+    line = screen.view(VIEW)
+    screen.box(line, _ACCENT, 2)
+    screen.place(line, screen.dp(46), screen.dp(3), screen.dp(7), CENTER_HORIZONTAL)
+    screen.add(box, line)
+    hint = screen.text("Bấm một mục để xem lệnh · Copy rồi dán vào máy tính", _BODY, 12)
+    JNI.call_void(hint, TEXT_VIEW, "setGravity", "(I)V", [CENTER])
+    screen.pad(hint, 0, 9, 0, 12)
+    screen.add(box, hint)
+    screen.add(box, screen.button("Mở APK / XAPK / APKM / APKS", _ACCENT, 8, _OPEN_PACKAGE))
+    return box
+
+
+def _card(screen: Screen, number: int, title: str, description: str, command: str) -> int:
+    card = screen.column()
+    screen.box(card, _CARD, 10, _STROKE)
+    JNI.call_void(card, VIEW, "setElevation", "(F)V", [jfloat(float(screen.dp(1)))])
+    screen.place(card, MATCH, WRAP, screen.dp(8))
+    head = screen.view("android/widget/LinearLayout")
+    JNI.call_void(head, "android/widget/LinearLayout", "setGravity", "(I)V", [CENTER_VERTICAL])
+    screen.pad(head, 14, 13, 14, 13)
+    name = screen.text(title, _TITLE, 15, "DEFAULT_BOLD")
+    screen.place(name, 0, WRAP, 0, -1, 1)
+    screen.add(head, name)
+    arrow = screen.text("▸", _ACCENT_LIGHT, 16, "DEFAULT_BOLD")
+    screen.add(head, arrow)
+    screen.on_click(head, _HEAD + number)
+    details = screen.column()
+    screen.pad(details, 14, 0, 14, 14)
+    JNI.call_void(details, VIEW, "setVisibility", "(I)V", [GONE])
+    screen.add(details, screen.text(description, _BODY, 12))
+    code = screen.text(command, _CODE, 12, "MONOSPACE")
+    screen.box(code, _CODE_BACKGROUND, 6, _STROKE)
+    screen.pad(code, 10, 8, 10, 8)
+    screen.place(code, MATCH, WRAP, screen.dp(10))
+    screen.add(details, code)
+    copy = screen.button("Copy", _ACCENT, 6, _COPY + number)
+    screen.place(copy, WRAP, WRAP, screen.dp(10), END)
+    screen.add(details, copy)
+    screen.add(card, head)
+    screen.add(card, details)
+    CARDS.details.append(JNI.global_ref(details))
+    CARDS.arrows.append(JNI.global_ref(arrow))
+    return card
+
+
+def _build(activity: int) -> None:
+    screen = Screen(activity)
+    CARDS.clear()
+    if CARDS.activity != 0:
+        JNI.drop_global(CARDS.activity)
+    CARDS.activity = JNI.global_ref(activity)
+    bar = JNI.call(activity, _ACTIVITY, "getActionBar", "()Landroid/app/ActionBar;", [])
+    if bar != 0:
+        JNI.call_void(bar, "android/app/ActionBar", "hide", "()V", [])
+    root = screen.column()
+    JNI.call_void(root, VIEW, "setBackgroundColor", "(I)V", [color(_BACKGROUND)])
+    # edge to edge since Android 15: keep clear of the status and navigation bars
+    JNI.call_void(root, VIEW, "setFitsSystemWindows", "(Z)V", [1])
+    screen.add(root, _header(screen))
+    cards = screen.column()
+    screen.pad(cards, 12, 0, 12, 24)
+    number = 0
+    for title, description, command in commands():
+        JNI.push_frame()
+        try:
+            screen.add(cards, _card(screen, number, title, description, command))
+        finally:
+            JNI.pop_frame()
+        number += 1
+    scroll = screen.view("android/widget/ScrollView")
+    screen.add(scroll, cards)
+    screen.place(scroll, MATCH, 0, 0, -1, 1)
+    screen.add(root, scroll)
+    JNI.call_void(activity, _ACTIVITY, "setContentView", "(Landroid/view/View;)V", [root])
+    # dark status and navigation icons on the light background
+    window = JNI.call(activity, _ACTIVITY, "getWindow", "()Landroid/view/Window;", [])
+    decor = JNI.call(window, "android/view/Window", "getDecorView", "()Landroid/view/View;", [])
+    JNI.call_void(decor, VIEW, "setSystemUiVisibility", "(I)V", [8192 | 16])
+
+
+def _toggle(number: int) -> None:
+    screen = Screen(CARDS.activity)
+    was = CARDS.opened
+    if was >= 0:
+        JNI.call_void(CARDS.details[was], VIEW, "setVisibility", "(I)V", [GONE])
+        screen.set_text(CARDS.arrows[was], "▸")
+        CARDS.opened = -1
+    if was != number:
+        JNI.call_void(CARDS.details[number], VIEW, "setVisibility", "(I)V", [VISIBLE])
+        screen.set_text(CARDS.arrows[number], "▾")
+        CARDS.opened = number
+
+
+def _copy_command(number: int) -> None:
+    command = commands()[number][2]
+    manager = JNI.call(CARDS.activity, CONTEXT, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
+                       [java_string(JNI, "clipboard")])
+    if manager == 0:
+        toast(CARDS.activity, "Không mở được clipboard")
+        return
+    clip = JNI.call_static("android/content/ClipData", "newPlainText",
+                           "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
+                           [java_string(JNI, "daomai"), java_string(JNI, command)])
+    JNI.call_void(manager, "android/content/ClipboardManager", "setPrimaryClip", "(Landroid/content/ClipData;)V", [clip])
+    # Android 13 shows its own confirmation
+    if JNI.static_int("android/os/Build$VERSION", "SDK_INT") < 33:
+        toast(CARDS.activity, "Đã chép: " + (command[0:40] + "…" if len(command) > 40 else command))
+
+
+def _choose_package() -> None:
+    intent = JNI.new(_INTENT, "(Ljava/lang/String;)V", [java_string(JNI, "android.intent.action.OPEN_DOCUMENT")])
+    JNI.call(intent, _INTENT, "addCategory", "(Ljava/lang/String;)Landroid/content/Intent;", [java_string(JNI, "android.intent.category.OPENABLE")])
+    # file managers label bundles oddly, so nothing is filtered out
+    JNI.call(intent, _INTENT, "setType", "(Ljava/lang/String;)Landroid/content/Intent;", [java_string(JNI, "*/*")])
+    JNI.call_void(CARDS.activity, _ACTIVITY, "startActivityForResult", "(Landroid/content/Intent;I)V", [intent, _PICK])
+
+
+def _display_name(activity: int, uri: int) -> str:
+    resolver = JNI.call(activity, CONTEXT, "getContentResolver", "()Landroid/content/ContentResolver;", [])
+    columns = JNI.new_array("java/lang/String", 1)
+    JNI.set_element(columns, 0, java_string(JNI, "_display_name"))
+    try:
+        cursor = JNI.call(resolver, "android/content/ContentResolver", "query",
+                          "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+                          [uri, columns, 0, 0, 0])
+        if cursor == 0:
+            return "package.apk"
+        name = ""
+        if JNI.call_bool(cursor, "android/database/Cursor", "moveToFirst", "()Z", []):
+            name = text_of(JNI, JNI.call(cursor, "android/database/Cursor", "getString", "(I)Ljava/lang/String;", [0]))
+        JNI.call_void(cursor, "android/database/Cursor", "close", "()V", [])
+        return name if name != "" else "package.apk"
+    except RuntimeError:
+        return "package.apk"
+
+
+def _install_result(activity: int, intent: int) -> None:
+    """The answer to commit(); the confirmation dialog must be started here."""
+    if intent == 0:
+        return
+    action = JNI.call(intent, _INTENT, "getAction", "()Ljava/lang/String;", [])
+    if text_of(JNI, action) != RESULT_ACTION:
+        return
+    status = JNI.call_int(intent, _INTENT, "getIntExtra", "(Ljava/lang/String;I)I",
+                          [java_string(JNI, "android.content.pm.extra.STATUS"), -1000])
+    if status == -1000:
+        return
+    if status == -1:                              # STATUS_PENDING_USER_ACTION
+        confirm = JNI.call(intent, _INTENT, "getParcelableExtra", "(Ljava/lang/String;)Landroid/os/Parcelable;",
+                           [java_string(JNI, "android.intent.extra.INTENT")])
+        if confirm != 0:
+            JNI.call(confirm, _INTENT, "addFlags", "(I)Landroid/content/Intent;", [268435456])
+            JNI.call_void(activity, CONTEXT, "startActivity", "(Landroid/content/Intent;)V", [confirm])
+    elif status == 0:
+        toast(activity, "Cài đặt thành công")
+    else:
+        message = JNI.call(intent, _INTENT, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;",
+                           [java_string(JNI, "android.content.pm.extra.STATUS_MESSAGE")])
+        toast(activity, "Cài đặt thất bại (" + str(status) + "): " + text_of(JNI, message))
+
+
+# ── callbacks ────────────────────────────────────────────────────────────────
+
+@callback("C")
+def _created(env: int, this: int, state: int) -> None:
+    JNI.env = env
+    try:
+        JNI.call_super(this, _ACTIVITY, "onCreate", "(Landroid/os/Bundle;)V", [state])
+        _build(this)
+        JOB.attach(this)
+        _install_result(this, JNI.call(this, _ACTIVITY, "getIntent", "()Landroid/content/Intent;", []))
+    except Exception as error:
+        log_error("activity: " + str(error))
+
+
+@callback("C")
+def _new_intent(env: int, this: int, intent: int) -> None:
+    JNI.env = env
+    try:
+        JNI.call_super(this, _ACTIVITY, "onNewIntent", "(Landroid/content/Intent;)V", [intent])
+        JNI.call_void(this, _ACTIVITY, "setIntent", "(Landroid/content/Intent;)V", [intent])
+        _install_result(this, intent)
+    except Exception as error:
+        log_error("new intent: " + str(error))
+
+
+@callback("C")
+def _resumed(env: int, this: int) -> None:
+    JNI.env = env
+    try:
+        JNI.call_super(this, _ACTIVITY, "onResume", "()V", [])
+        JOB.resume()
+    except Exception as error:
+        log_error("resume: " + str(error))
+
+
+@callback("C")
+def _picked(env: int, this: int, request: i32, result: i32, data: int) -> None:
+    JNI.env = env
+    try:
+        JNI.call_super(this, _ACTIVITY, "onActivityResult", "(IILandroid/content/Intent;)V", [int(request), int(result), data])
+        if int(request) != _PICK or int(result) != -1 or data == 0:
+            return
+        uri = JNI.call(data, _INTENT, "getData", "()Landroid/net/Uri;", [])
+        if uri == 0:
+            return
+        try:
+            JOB.start(uri, _display_name(this, uri))
+        except RuntimeError as error:
+            JOB.fail(str(error))
+    except Exception as error:
+        log_error("activity result: " + str(error))
+
+
+@callback("C")
+def _clicked(env: int, this: int, view: int) -> None:
+    JNI.env = env
+    try:
+        id = JNI.get_int(this, PACKAGE + "Click", "id")
+        if id == _OPEN_PACKAGE:
+            _choose_package()
+        elif id >= _COPY:
+            _copy_command(id - _COPY)
+        elif id >= _HEAD:
+            _toggle(id - _HEAD)
+    except Exception as error:
+        log_error("click: " + str(error))
+
+
+@callback("C")
+def _install_step(env: int, this: int) -> None:
+    JNI.env = env
+    try:
+        JOB.slice()
+    except Exception as error:
+        log_error("install: " + str(error))
+
+
+def _bind(name: str, method: str, signature: str, function: int) -> None:
+    register(JNI, PACKAGE + name, [method], [signature], [function])
+
+
+def register_main_screen() -> None:
+    created = callback_address(_created)
+    _bind("MainActivity", "onCreate", "(Landroid/os/Bundle;)V", created)
+    intent = callback_address(_new_intent)
+    _bind("MainActivity", "onNewIntent", "(Landroid/content/Intent;)V", intent)
+    resumed = callback_address(_resumed)
+    _bind("MainActivity", "onResume", "()V", resumed)
+    picked = callback_address(_picked)
+    _bind("MainActivity", "onActivityResult", "(IILandroid/content/Intent;)V", picked)
+    clicked = callback_address(_clicked)
+    _bind("Click", "onClick", "(Landroid/view/View;)V", clicked)
+    step = callback_address(_install_step)
+    _bind("InstallStep", "run", "()V", step)

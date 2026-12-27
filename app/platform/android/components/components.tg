@@ -3,6 +3,7 @@
 from android.jni import Jni, jfloat
 from android.log import log_error
 from app.platform.android.base.platform_jni import JNI, java_string, register, text_of
+from app.platform.android.components.main_screen import register_main_screen
 
 _PACKAGE = "com/daomai/agent/"
 _CONTEXT = "android/content/Context"
@@ -286,19 +287,6 @@ def _flash_activity(env: int, this: int, state: int) -> None:
 
 
 @callback("C")
-def _main_activity(env: int, this: int, state: int) -> None:
-    JNI.env = env
-    try:
-        JNI.call_super(this, _ACTIVITY, "onCreate", "(Landroid/os/Bundle;)V", [state])
-        label = JNI.new("android/widget/TextView", "(Landroid/content/Context;)V", [this])
-        JNI.call_void(label, "android/widget/TextView", "setText", "(Ljava/lang/CharSequence;)V", [java_string(JNI, _BANNER)])
-        JNI.call_void(label, "android/view/View", "setPadding", "(IIII)V", [48, 96, 48, 48])
-        JNI.call_void(this, _ACTIVITY, "setContentView", "(Landroid/view/View;)V", [label])
-    except Exception as error:
-        log_error("activity: " + str(error))
-
-
-@callback("C")
 def _flash_receiver(env: int, this: int, context: int, intent: int) -> None:
     JNI.env = env
     try:
@@ -374,8 +362,7 @@ def _bind(name: str, method: str, signature: str, function: int) -> None:
 def register_components() -> None:
     received = "(Landroid/content/Context;Landroid/content/Intent;)V"
     created = "(Landroid/os/Bundle;)V"
-    activity = callback_address(_main_activity)
-    _bind("MainActivity", "onCreate", created, activity)
+    register_main_screen()
     flash = callback_address(_flash_activity)
     _bind("DMFlash", "onCreate", created, flash)
     torch = callback_address(_flash_receiver)

@@ -41,6 +41,16 @@ def _classes() -> list[DexClass]:
 
     activity = _class("MainActivity", "Landroid/app/Activity;", LOAD_INSTALLED)
     _method(activity, "onCreate", "V", ["Landroid/os/Bundle;"])
+    _method(activity, "onNewIntent", "V", ["Landroid/content/Intent;"])
+    _method(activity, "onResume", "V", [])
+    _method(activity, "onActivityResult", "V", ["I", "I", "Landroid/content/Intent;"])
+    click = _class("Click", "Ljava/lang/Object;", LOAD_INSTALLED)
+    click.interfaces.append("Landroid/view/View$OnClickListener;")
+    click.fields.append("id:I")
+    _method(click, "onClick", "V", ["Landroid/view/View;"])
+    step = _class("InstallStep", "Ljava/lang/Object;", LOAD_INSTALLED)
+    step.interfaces.append("Ljava/lang/Runnable;")
+    _method(step, "run", "V", [])
     flash = _class("DMFlash", "Landroid/app/Activity;", LOAD_INSTALLED)
     _method(flash, "onCreate", "V", ["Landroid/os/Bundle;"])
 
@@ -50,7 +60,7 @@ def _classes() -> list[DexClass]:
     _method(keyboard, "onDestroy", "V", [])
 
     return [main, _video_server(), activity, flash, keyboard, _receiver("ImeReceiver"), _receiver("DMFlashReceiver"),
-            _receiver("WallpaperReceiver"), _receiver("AdminReceiver")]
+            _receiver("WallpaperReceiver"), _receiver("AdminReceiver"), click, step]
 
 
 def run() -> None:

@@ -8,6 +8,8 @@ Working:
 
 - automation daemon (`com.daomai.agent.Main -server <socket>`): screenshots,
   layout dump, find colour and image, touch, keys, text, clipboard, proxy
+- the app's screen: the adb commands with Copy buttons, and installing APK,
+  XAPK, APKM and APKS files
 - video, audio and control server (`com.genymobile.scrcpy.Server`), speaking
   the scrcpy protocol
 
@@ -36,6 +38,7 @@ module (`-TigrAndroid <path>`). Without `-Keystore` a debug key is used.
 .\tools\check_platform.ps1 -Serial <phone>        # Linux layer, on a phone
 .\test\ui\smoke.ps1 -Serial <phone>               # daemon
 .\test\ui\layout.ps1 -Serial <phone>              # layout and selectors
+.\test\ui\install.ps1 -Serial <phone>             # app screen and installing a bundle
 .\test\ui\stream.ps1 -Serial <phone> -Checks -Audio   # video, audio, control
 .\test\agent\gateway.ps1 -Serial <phone> [-Quic]       # agent against the gateway in WSL
 .\test\agent\quic_check.ps1 -Serial <phone>            # QUIC handshakes and sound

@@ -1,0 +1,38 @@
+import sys
+from app.core.install.splits import base_name, select_splits
+
+
+class Tally:
+    failed: int
+
+    def __init__(self):
+        self.failed = 0
+
+
+TALLY = Tally()
+
+
+def check(name: str, got: list[int], wanted: list[int]) -> None:
+    ok = got == wanted
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else ": " + str(got)))
+    if not ok:
+        TALLY.failed += 1
+
+
+def main() -> None:
+    arm64 = ["arm64-v8a", "armeabi-v7a", "armeabi"]
+    bundle = ["base.apk", "split_config.armeabi_v7a.apk", "split_config.arm64_v8a.apk", "split_config.x86.apk",
+              "split_config.hdpi.apk", "split_config.xxhdpi.apk", "split_config.xxxhdpi.apk", "split_config.vi.apk"]
+    check("best abi and density", select_splits(bundle, arm64, 480), [0, 2, 5, 7])
+    check("32-bit phone", select_splits(bundle, ["armeabi-v7a"], 240), [0, 1, 4, 7])
+    check("between densities takes the higher", select_splits(["config.hdpi.apk", "config.xhdpi.apk"], arm64, 280), [1])
+    check("groups are separate", select_splits(["split_a.hdpi.apk", "split_a.xxhdpi.apk", "split_b.hdpi.apk"], arm64, 480), [1, 2])
+    check("no abi fits", select_splits(["base.apk", "config.x86_64.apk"], arm64, 480), [0])
+    check("plain apks stay", select_splits(["base.apk", "dir/feature.apk", "res.nodpi.apk"], arm64, 480), [0, 1, 2])
+    if base_name("a\\b/c.apk") != "c.apk":
+        print("FAIL base name")
+        TALLY.failed += 1
+    sys.exit(TALLY.failed)
+
+
+main()

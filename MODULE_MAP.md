@@ -13,6 +13,8 @@ Android calls; everything under `app/platform` does.
 | `app/core/auto/gesture.tg` | The path of a human-looking swipe (30 % / 40 % / 30 %). |
 | `app/core/auto/json.tg` | The little JSON the daemon needs: parsing selectors, writing replies. |
 | `app/core/auto/selector.tg` | uiautomator2-style selectors and the -layout field filter. They must mean the same as the host's matching: an unknown keyword fails the whole selector, because ignoring it would widen it and tap something else. |
+| `app/core/help/commands.tg` | The adb commands the app's screen lists: (title, description, command). |
+| `app/core/install/splits.tg` | Which APKs of a bundle (.xapk, .apkm, .apks) belong to this phone. A bundle carries splits for every configuration: of each ABI and screen density set only one may be installed; base, feature and language splits all stay. |
 | `app/core/protocol/gateway.tg` | Agent <-> gateway messages: the envelope, the control-stream framing and the header in front of every access unit. |
 | `app/core/protocol/wire.tg` | The part of protobuf the gateway protocol uses: varints and length-delimited fields. Zero values are left out, as prost does. |
 | `app/core/quic/params.tg` | Variable-length integers and the transport parameters (RFC 9000 16, 18). |
@@ -28,6 +30,9 @@ Android calls; everything under `app/platform` does.
 | `app/platform/android/base/shell_context.tg` | A Context whose package matches the shell uid this process runs as. |
 | `app/platform/android/base/unix_socket.tg` | Abstract-namespace Unix sockets (bionic). |
 | `app/platform/android/components/components.tg` | The installed app's components: torch, numbered wallpaper, keyboard. |
+| `app/platform/android/components/install_job.tg` | Installing what the user picked: an APK, or a bundle of splits. The app has one thread, so the work is cut into slices posted to the main looper. |
+| `app/platform/android/components/main_screen.tg` | What the app shows when opened: a button that installs an APK or a bundle, and every adb command the APK understands, each with a Copy button. |
+| `app/platform/android/components/widgets.tg` | The few Android views the app's screen is built from, made in code. |
 | `app/platform/android/daemon/cli.tg` | The one-shot verbs of `app_process ... com.daomai.agent.Main`. |
 | `app/platform/android/daemon/commands.tg` | What each request line of the daemon does. |
 | `app/platform/android/daemon/server.tg` | The `daomai` daemon: one client, one request line, one reply line. |

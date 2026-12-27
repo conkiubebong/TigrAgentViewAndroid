@@ -1,0 +1,47 @@
+"""The adb commands the app's screen lists: (title, description, command)."""
+
+_RUN = "adb shell app_process -Djava.class.path=/data/local/tmp/daomai.apk /data/local/tmp com.daomai.agent.Main"
+
+
+def commands() -> list[tuple[str, str, str]]:
+    return [
+        ("Đẩy APK sang máy",
+         "Bắt buộc chạy trước. Factory reset xoá /data/local/tmp nên phải đẩy lại sau mỗi lần reset.",
+         "adb push daomai.apk /data/local/tmp/daomai.apk"),
+        ("Tìm ảnh trong ảnh",
+         "Gõ trong daemon: ảnh mẫu dạng base64, hoặc @tên nếu mẫu đã đẩy vào /data/local/tmp/mau/. Bốn số cuối khoanh vùng tìm (x1 y1 x2 y2). Trả về 'x y điểm', toạ độ là TÂM để chạm thẳng vào.",
+         "findimage @forgot_email.png 0.95 0 333 1080 1887"),
+        ("Đọc màn hình",
+         "Trả về toàn bộ cây giao diện dạng JSON: text, class, id, mô tả, toạ độ.",
+         _RUN + " -layout text,class,package,resource-id,content-desc,bounds,click"),
+        ("Chạm toạ độ",
+         "MotionEvent thật qua input manager, không phải 'input tap'. Tham số: x y [giữ_ms] [số_lần] [nghỉ_ms] [lệch_px].",
+         _RUN + " -touch 540 1200 40 1"),
+        ("Vuốt",
+         "Tham số: x1 y1 x2 y2 [thời_lượng_ms] [số_bước] [lệch_px].",
+         _RUN + " -swipe 540 1600 540 800 400 10"),
+        ("Chụp màn hình",
+         "In ra PNG mã hoá base64. Bỏ chữ base64 để nhận PNG nhị phân thô.",
+         _RUN + " -screenshot base64"),
+        ("Đọc clipboard",
+         "Đọc qua binder clipboard nên chạy được từ shell.",
+         _RUN + " -readClipboard"),
+        ("Lưu WiFi IP tĩnh",
+         "Tham số: ssid bảo_mật mật_khẩu ip[/prefix] gateway dns. Thêm chữ 'connect' ở cuối để nối ngay.",
+         _RUN + " -wifi TenWifi wpa2 MatKhau 10.10.0.15/16 10.10.0.1 8.8.8.8,8.8.4.4"),
+        ("Chạy daemon (nhanh hơn nhiều)",
+         "Giữ sẵn kết nối UiAutomation. Mỗi lệnh một lần tốn thời gian khởi động Android runtime; daemon chỉ trả giá đó một lần.",
+         _RUN + " -server daomai"),
+        ("Mở cổng tới daemon",
+         "Chạy trên PC sau khi daemon lên. adb tự chọn cổng và in ra.",
+         "adb forward tcp:0 localabstract:daomai"),
+        ("Bật bàn phím DaoMai",
+         "Cần cho việc gõ chữ. Gõ đi qua broadcast nên cả chuỗi vào cùng lúc.",
+         "adb shell ime enable com.daomai.agent/.DaoMaiIME && adb shell ime set com.daomai.agent/.DaoMaiIME"),
+        ("Gõ chữ",
+         "Chuỗi mã hoá base64 để chữ có dấu không bị hỏng.",
+         "adb shell am broadcast -a ADB_INPUT_B64 --es msg $(echo -n 'xin chao' | base64)"),
+        ("Tắt daemon",
+         "Giải phóng khe UiAutomation: Android chỉ cho một kết nối tại một thời điểm.",
+         "adb shell pkill -f com.daomai.agent.Main"),
+    ]

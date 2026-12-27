@@ -1,0 +1,69 @@
+"""Which APKs of a bundle (.xapk, .apkm, .apks) belong to this phone. A bundle
+carries splits for every configuration: of each ABI and screen density set only
+one may be installed; base, feature and language splits all stay."""
+
+_ABIS = ["arm64-v8a", "arm64_v8a", "armeabi-v7a", "armeabi_v7a", "x86_64", "x86"]
+_DENSITIES = ["xxxhdpi", "xxhdpi", "xhdpi", "tvdpi", "hdpi", "mdpi", "ldpi", "nodpi"]
+_DPI = [640, 480, 320, 213, 240, 160, 120, 0]
+
+
+def base_name(path: str) -> str:
+    text = path.replace("\\", "/")
+    return text[text.rfind("/") + 1:len(text)]
+
+
+def _word_at(name: str, token: str) -> int:
+    """Where `token` stands on its own (not the "hdpi" inside "xxhdpi"), or -1."""
+    letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    at = name.find(token)
+    while at >= 0:
+        end = at + len(token)
+        if (at == 0 or name[at - 1] not in letters) and (end >= len(name) or name[end] not in letters):
+            return at
+        at = name.find(token, at + 1)
+    return -1
+
+
+def _token(name: str, tokens: list[str]) -> str:
+    for token in tokens:
+        if _word_at(name, token) >= 0:
+            return token
+    return ""
+
+
+def select_splits(names: list[str], device_abis: list[str], device_dpi: int) -> list[int]:
+    """The indices of `names` to install, in order."""
+    keep: list[int] = []
+    best: dict[str, int] = {}           # configuration group -> index
+    score: dict[str, int] = {}          # lower is better
+    for i in range(len(names)):
+        name = base_name(names[i]).lower()
+        if name.endswith(".apk"):
+            name = name[0:len(name) - 4]
+        abi = _token(name, _ABIS)
+        if abi != "":
+            wanted = abi.replace("_", "-")
+            rank = -1
+            for k in range(len(device_abis)):
+                if device_abis[k].lower() == wanted:
+                    rank = k
+                    break
+            if rank < 0:
+                continue                # an ABI this phone cannot run
+            group = "abi:" + name.replace(abi, "#")
+        else:
+            density = _token(name, _DENSITIES)
+            if density == "" or density == "nodpi":
+                keep.append(i)
+                continue
+            dpi = _DPI[_DENSITIES.index(density)]
+            # closest density; between two equally close, the higher one
+            rank = abs(dpi - device_dpi) * 2 - (1 if dpi > device_dpi else 0)
+            group = "dpi:" + name.replace(density, "#")
+        if group not in best or rank < score[group]:
+            best[group] = i
+            score[group] = rank
+    for group in best:
+        keep.append(best[group])
+    keep.sort()
+    return keep
