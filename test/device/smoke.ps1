@@ -46,7 +46,17 @@ try {
     Ask 'keycombo 0 4' 'back key' | Out-Null
     Ask 'swipe 900 1200 150 1200 300 20' 'swipe left' | Out-Null
     Ask 'keycombo 0 3' 'home key' | Out-Null
+    # Vietnamese + a character outside the basic plane, built from code points
+    $sample = 'Ti' + [char]0x1EBF + 'ng Vi' + [char]0x1EC7 + 't ' + [char]::ConvertFromUtf32(0x1F600)
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sample))
+    Ask "clipset $encoded" 'clipset' | Out-Null
+    $got = Ask 'clipget' 'clipget'
+    Write-Host ('clipboard round trip: ' + ($got -ceq "b64 $encoded"))
     Ask 'quit' 'quit' | Out-Null
+    $once = & $adb -s $Serial shell "CLASSPATH=$remote/daomai.apk app_process / com.daomai.agent.Main -auto size"
+    Write-Host "-auto size: $once"
+    $read = & $adb -s $Serial shell "CLASSPATH=$remote/daomai.apk app_process / com.daomai.agent.Main -readClipboard"
+    Write-Host ('-readClipboard matches: ' + (([Text.Encoding]::UTF8.GetBytes("$read")).Length -gt 0))
 } finally {
     $client.Close()
     & $adb -s $Serial forward --remove "tcp:$Port"

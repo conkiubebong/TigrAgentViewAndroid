@@ -1,15 +1,41 @@
 """What each request line of the daemon does."""
 
+import mem
+import time
 from android.jni import Jni
 from bitmap import Picture, decode_base64, decode_file, decode_image, png_base64
+from clipboard import get_text, set_text
 from command import number, three_places, whole, words_of
 from display import Mirror, display_size
 from find import ColorSpec, Hit, Pixels, Region, find_color, find_images
 from input import key_combo, swipe, touch
-from platform_jni import JNI, Blob
+from platform_jni import JNI, Blob, bytes_of, text_of
 
 _TEMPLATES = "/data/local/tmp/mau/"
 _ALL_LIMIT = 64
+
+
+def _text_of_base64(word: str) -> str:
+    blob = bytes_of(JNI, decode_base64(word))
+    raw: list[u8] = []
+    for i in range(blob.size):
+        raw.append(u8(mem.read_u8(blob.data + i)))
+    blob.free()
+    return raw.decode_utf8()
+
+
+def _base64_of(text: str) -> str:
+    raw: list[u8] = text.encode_utf8z()
+    size = len(raw) - 1
+    array = JNI.new_bytes(size)
+    block = mem.alloc(size if size > 0 else 1)
+    for i in range(size):
+        byte = int(raw[i])
+        mem.write_u8(block + i, byte)
+    JNI.set_bytes(array, block, size)
+    mem.free(block)
+    line = JNI.call_static("android/util/Base64", "encodeToString", "([BI)Ljava/lang/String;", [array, 2])
+    return text_of(JNI, line)
 
 
 class Commands:
@@ -52,6 +78,21 @@ class Commands:
             return "ok"
         if command == "keycombo":
             key_combo(whole(a, 1, 0), whole(a, 2, 0))
+            return "ok"
+        if command == "clipget":
+            if len(a) > 1 and a[1] == "copy":
+                key_combo(12288, 31)        # Ctrl+C
+                time.sleep(0.15)
+            text = get_text()
+            if len(text) == 0:
+                return "empty"
+            return "b64 " + _base64_of(text)
+        if command == "clipset":
+            text = _text_of_base64(a[1]) if len(a) > 1 else ""
+            if not set_text(text):
+                return "err clipboard"
+            if len(a) > 2 and a[2] == "paste":
+                key_combo(12288, 50)        # Ctrl+V
             return "ok"
         if command == "screenshot":
             return self._screenshot(a)

@@ -52,19 +52,46 @@ def bytes_of(jni: Jni, array: int) -> Blob:
 
 
 def text_of(jni: Jni, value: int) -> str:
-    """A Java String as str; "" for null."""
+    """A Java String as str ("" for null). Read as UTF-16: JNI's UTF calls use
+    Modified UTF-8, which is not UTF-8 outside the basic plane."""
     if value == 0:
         return ""
-    chars = _call3(jni.fn(169), jni.env, value, 0)       # GetStringUTFChars
+    size = int(_call2(jni.fn(164), jni.env, value)) & 0xFFFFFFFF     # GetStringLength
+    chars = _call3(jni.fn(165), jni.env, value, 0)                   # GetStringChars
     if chars == 0:
         return ""
-    size = int(_call2(jni.fn(168), jni.env, value)) & 0xFFFFFFFF     # GetStringUTFLength
-    raw: list[u8] = []
-    for i in range(size):
-        raw.append(u8(mem.read_u8(chars + i)))
-    _call3(jni.fn(170), jni.env, value, chars)          # ReleaseStringUTFChars
-    return raw.decode_utf8()
+    parts: list[str] = []
+    i = 0
+    while i < size:
+        unit = mem.read_u16(chars + i * 2)
+        i += 1
+        if 55296 <= unit < 56320 and i < size:
+            low = mem.read_u16(chars + i * 2)
+            if 56320 <= low < 57344:
+                unit = 65536 + ((unit - 55296) << 10) + (low - 56320)
+                i += 1
+        parts.append(chr(unit))
+    _call3(jni.fn(166), jni.env, value, chars)                       # ReleaseStringChars
+    return "".join(parts)
 
+
+def java_string(jni: Jni, text: str) -> int:
+    """A new Java String (a local reference)."""
+    units = mem.alloc(len(text) * 4 + 2)
+    count = 0
+    for ch in text:
+        code = ord(ch)
+        if code >= 65536:
+            code -= 65536
+            mem.write_u16(units + count * 2, 55296 + (code >> 10))
+            count += 1
+            code = 56320 + (code & 1023)
+        mem.write_u16(units + count * 2, code)
+        count += 1
+    value = _call3(jni.fn(163), jni.env, units, count)               # NewString
+    mem.free(units)
+    jni.check("NewString")
+    return value
 
 def strings(jni: Jni, array: int) -> list[str]:
     """A Java String[] as a list."""

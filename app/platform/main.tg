@@ -4,8 +4,8 @@ import mem
 from android.cmem import c_text
 from android.jni import Jni
 from android.log import log_error
+from cli import run
 from platform_jni import JNI, register, strings
-from server import serve
 
 _JNI_VERSION_1_6 = 65542
 
@@ -15,19 +15,12 @@ def _get_env(f: int, vm: int, out: list[int], version: int) -> i32:
     pass
 
 
-def _run(words: list[str]) -> None:
-    JNI.call_static_void("android/os/Looper", "prepareMainLooper", "()V", [])
-    if len(words) >= 1 and words[0] == "-server":
-        serve(words[1] if len(words) > 1 else "daomai")
-    else:
-        print("usage: -server [name]")
-
-
 @callback("C")
 def _main(env: int, cls: int, args: int) -> None:
     JNI.env = env
     try:
-        _run(strings(JNI, args))
+        JNI.call_static_void("android/os/Looper", "prepareMainLooper", "()V", [])
+        run(strings(JNI, args))
     except Exception as error:
         log_error("main: " + str(error))
         print("MainException: " + str(error))
