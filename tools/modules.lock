@@ -13,4 +13,4 @@ tigr_sha256  93a80b3bc15254ff9cadd8f53c58bb8b948fecc3a19735f4ea48651426646ccd  h
 tigr_tls  81c5b93926873cc26a5da06e31f37869bac6db4505fcc1eaadc29fba061a8a9b  https://github.com/conkiubebong/tigr_tls/releases/download/v0.2.0/tigr_tls-v0.2.0.zip
 tigr_x25519  61715f07ac75076363ac2110fdf590fa109c7a4147f774e70ff3053e931f5b40  https://github.com/conkiubebong/tigr_x25519/releases/download/v0.2.0/tigr_x25519-v0.2.0.zip
 tigr_x509  40d63ce740912c2a808dbf65f25f9d54e05e144061acedeb1b8e1306e6746b24  https://github.com/conkiubebong/tigr_x509/releases/download/v0.2.1/tigr_x509-v0.2.1.zip
-tigr_android  b9837063454dffa3eb5e52deb8cfa4c2e100e9a2a2e6bbd62311e93beeaa16fd  https://github.com/conkiubebong/tigr_android/releases/download/v0.1.0/tigr_android-v0.1.0.zip
+tigr_android  2b869773dd6a3bd67624ccfd527459a46e524b27c7299233f5e3b58e21a86fdd  https://github.com/conkiubebong/tigr_android/releases/download/v0.1.1/tigr_android-v0.1.1.zip
