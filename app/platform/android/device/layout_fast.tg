@@ -1,0 +1,299 @@
+"""The unfiltered layout dump, written straight into C memory as UTF-8.
+
+Same bytes as `layout.Dump`, without a Tigr str or a method lookup per node:
+those took two thirds of a dump's time."""
+
+import mem
+from app.core.auto.gesture import RANDOM
+from app.core.auto.json_bytes import Bytes, Text
+from app.core.auto.selector import FILTER_REQUIRED, layout_options, parse_filters
+from app.platform.android.base.platform_jni import JNI, Blob
+from app.platform.android.device.display import display_size
+from app.platform.android.device.layout import AUTOMATION, _header
+
+_NODE = "android/view/accessibility/AccessibilityNodeInfo"
+_RECT = "android/graphics/Rect"
+_SEQUENCE = "Ljava/lang/CharSequence;"
+_FIELDS = ["class", "package", "resource-id", "text", "content-desc"]
+_GETTERS = ["getClassName", "getPackageName", "getViewIdResourceName", "getText", "getContentDescription"]
+
+
+@extern("C", indirect=True)
+def _call2(f: int, env: int, a: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _call3(f: int, env: int, a: int, b: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _call4(f: int, env: int, a: int, b: int, c: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _call5(f: int, env: int, a: int, b: int, c: int, d: int) -> int:
+    pass
+
+
+class FastDump:
+    """Kept between dumps: method and field IDs, the constant pieces of a row,
+    and the buffer the node's five strings are read into."""
+    ready: bool
+    getters: list[int]
+    to_string: int
+    bounds_in_screen: int
+    child_count: int
+    child: int
+    visible: int
+    recycle: int
+    edges: list[int]          # field IDs: left, top, right, bottom
+    keys: list[Text]          # `"name":"` for each of _FIELDS
+    bounds_key: Text
+    click_key: Text
+    random_key: Text
+    args: int                 # one jvalue
+    units: int                # UTF-16 of the current node's strings
+    capacity: int             # in units
+    starts: list[int]
+    lengths: list[int]
+    rect: int                 # this dump's scratch Rect
+    wanted: list[bool]
+    needed: list[int]         # fields of which one must be non-empty, -1: another name
+    bounds: bool
+    click: bool
+    random: bool
+    width: int
+    height: int
+
+    def __init__(self):
+        self.ready = False
+        self.getters = []
+        self.to_string = 0
+        self.bounds_in_screen = 0
+        self.child_count = 0
+        self.child = 0
+        self.visible = 0
+        self.recycle = 0
+        self.edges = []
+        self.keys = []
+        self.bounds_key = Text("")
+        self.click_key = Text("")
+        self.random_key = Text("")
+        self.args = 0
+        self.units = 0
+        self.capacity = 0
+        self.starts = []
+        self.lengths = []
+        self.rect = 0
+        self.wanted = []
+        self.needed = []
+        self.bounds = False
+        self.click = False
+        self.random = False
+        self.width = 0
+        self.height = 0
+    def _prepare(self) -> None:
+        if self.ready:
+            return
+        for name in _GETTERS:
+            result = "Ljava/lang/String;" if name == "getViewIdResourceName" else _SEQUENCE
+            self.getters.append(JNI._member(33, _NODE, name, "()" + result))
+        self.to_string = JNI._member(33, "java/lang/Object", "toString", "()Ljava/lang/String;")
+        self.bounds_in_screen = JNI._member(33, _NODE, "getBoundsInScreen", "(Landroid/graphics/Rect;)V")
+        self.child_count = JNI._member(33, _NODE, "getChildCount", "()I")
+        self.child = JNI._member(33, _NODE, "getChild", "(I)L" + _NODE + ";")
+        self.visible = JNI._member(33, _NODE, "isVisibleToUser", "()Z")
+        self.recycle = JNI._member(33, _NODE, "recycle", "()V")
+        for name in ["left", "top", "right", "bottom"]:
+            self.edges.append(JNI._member(94, _RECT, name, "I"))
+        for name in _FIELDS:
+            self.keys.append(Text("\"" + name + "\":\""))
+        self.bounds_key.free()
+        self.click_key.free()
+        self.random_key.free()
+        self.bounds_key = Text("\"bounds\":\"")
+        self.click_key = Text("\"click\":\"")
+        self.random_key = Text("\"click_random\":\"")
+        self.args = mem.alloc(8)
+        self.capacity = 1024
+        self.units = mem.alloc(self.capacity * 2)
+        self.starts = [0, 0, 0, 0, 0]
+        self.lengths = [0, 0, 0, 0, 0]
+        self.ready = True
+
+    def _object(self, target: int, method: int) -> int:
+        result = _call4(JNI.fn(36), JNI.env, target, method, self.args)
+        JNI.check("layout")
+        return result
+
+    def _read(self, node: int) -> int:
+        """The five strings into `units`; returns their total length."""
+        total = 0
+        for i in range(5):
+            method = self.getters[i]
+            value = self._object(node, method)
+            size = 0
+            if value != 0:
+                string = self._object(value, self.to_string)
+                if string != 0:
+                    size = int(_call2(JNI.fn(164), JNI.env, string)) & 0xFFFFFFFF     # GetStringLength
+                    if total + size > self.capacity:
+                        self._grow(total, total + size)
+                    _call5(JNI.fn(220), JNI.env, string, 0, size, self.units + total * 2)   # GetStringRegion
+            self.starts[i] = total
+            self.lengths[i] = size
+            total += size
+        return total
+
+    def _grow(self, used: int, wanted: int) -> None:
+        capacity = self.capacity * 2
+        while capacity < wanted:
+            capacity *= 2
+        block = mem.alloc(capacity * 2)
+        for i in range(used):
+            mem.write_u16(block + i * 2, mem.read_u16(self.units + i * 2))
+        mem.free(self.units)
+        self.units = block
+        self.capacity = capacity
+
+    def _edge(self, index: int) -> int:
+        field = self.edges[index]
+        raw = _call3(JNI.fn(100), JNI.env, self.rect, field) & 0xFFFFFFFF          # GetIntField
+        return raw - 0x100000000 if raw >= 0x80000000 else raw
+
+    def _place(self, out: Bytes, node: int, comma: bool) -> None:
+        mem.write_u64(self.args, self.rect)
+        _call4(JNI.fn(63), JNI.env, node, self.bounds_in_screen, self.args)        # CallVoidMethodA
+        JNI.check("getBoundsInScreen")
+        left = max(0, self._edge(0))
+        top = max(0, self._edge(1))
+        right = min(self.width, self._edge(2))
+        bottom = min(self.height, self._edge(3))
+        if left >= right or top >= bottom:
+            left = 0
+            top = 0
+            right = 0
+            bottom = 0
+        if self.bounds:
+            comma = _key(out, self.bounds_key, comma)
+            out.number(left)
+            out.byte(32)
+            out.number(top)
+            out.byte(44)
+            out.number(right)
+            out.byte(32)
+            out.number(bottom)
+            out.byte(34)
+        if self.click:
+            comma = _key(out, self.click_key, comma)
+            out.number((left + right) // 2)
+            out.byte(32)
+            out.number((top + bottom) // 2)
+            out.byte(34)
+        if self.random:
+            x = left + int(RANDOM.next() * float(right - left + 1))
+            y = top + int(RANDOM.next() * float(bottom - top + 1))
+            comma = _key(out, self.random_key, comma)
+            out.number(x)
+            out.byte(32)
+            out.number(y)
+            out.byte(34)
+
+    def _passes(self) -> bool:
+        if len(self.needed) == 0:
+            return True
+        for index in self.needed:
+            if index >= 0 and self.lengths[index] > 0:
+                return True
+        return False
+
+    def _visit(self, out: Bytes, node: int, depth: int) -> None:
+        # an entirely anonymous node is dropped with everything under it
+        if self._read(node) == 0:
+            return
+        comma = False
+        boxed = self.bounds or self.click
+        any_field = False
+        for i in range(5):
+            if self.wanted[i]:
+                any_field = True
+        if (any_field or boxed) and self._passes():
+            out.byte(44)
+            out.byte(123)
+            for i in range(5):
+                if self.wanted[i]:
+                    key = self.keys[i]
+                    comma = _key(out, key, comma)
+                    start = self.starts[i]
+                    length = self.lengths[i]
+                    out.value(self.units + start * 2, length)
+                    out.byte(34)
+            if boxed:
+                self._place(out, node, comma)
+            out.byte(125)
+        if depth >= 64:
+            return
+        count = _call4(JNI.fn(51), JNI.env, node, self.child_count, self.args) & 0xFFFFFFFF
+        JNI.check("getChildCount")
+        for i in range(count):
+            JNI.push_frame()
+            try:
+                mem.write_u64(self.args, i)
+                child = self._object(node, self.child)
+                if child != 0 and (_call4(JNI.fn(39), JNI.env, child, self.visible, self.args) & 255) != 0:
+                    self._visit(out, child, depth + 1)
+                    _call4(JNI.fn(63), JNI.env, child, self.recycle, self.args)
+                    JNI.check("recycle")
+            finally:
+                JNI.pop_frame()
+
+    def dump(self, options: str, names: list[str], width: int, height: int, rotation: int, root: int) -> Blob:
+        self._prepare()
+        self.needed = []
+        for name in names:
+            self.needed.append(_FIELDS.index(name) if name in _FIELDS else -1)
+        self.wanted = []
+        for name in _FIELDS:
+            self.wanted.append(name in options)
+        self.bounds = "bounds" in options
+        self.click = "click" in options
+        self.random = "click_random" in options
+        self.width = width
+        self.height = height
+        self.rect = JNI.new(_RECT, "()V", [])
+        out = Bytes(16384)
+        try:
+            header = Text("[" + _header(width, height, rotation, ""))
+            out.put(header.data, header.size)
+            header.free()
+            self._visit(out, root, 0)
+            out.byte(93)
+        except RuntimeError as error:
+            out.free()
+            raise error
+        return Blob(out.data, out.size)
+
+
+def _key(out: Bytes, key: Text, comma: bool) -> bool:
+    if comma:
+        out.byte(44)
+    out.put(key.data, key.size)
+    return True
+
+
+FAST = FastDump()
+
+
+def fast_layout(spec: str) -> tuple[bool, Blob]:
+    """(False, empty) when only the str path can answer: a filtered dump, or no window."""
+    options = layout_options(spec)
+    names: list[str] = []
+    for item in parse_filters(options):
+        if item.mode != FILTER_REQUIRED:
+            return (False, Blob(0, 0))
+        names.append(item.field)
+    size = display_size()
+    root = AUTOMATION.root()
+    if root == 0:
+        return (False, Blob(0, 0))
+    return (True, FAST.dump(options, names, size.width, size.height, size.rotation, root))

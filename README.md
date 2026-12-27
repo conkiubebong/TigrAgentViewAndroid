@@ -118,16 +118,19 @@ On one Android 16 phone (1080x2340), against the Java agent with Rust helpers
 | screenshot | 248-254 ms | 201-206 ms |
 | findcolor | 62-64 ms | 4.5-5.6 ms |
 | findimage | 550-570 ms | 256-288 ms |
-| layout, 23 nodes | 9 ms | 13-14 ms |
-| layout, 73 nodes | 11-16 ms | 31 ms |
-| layout, 211 nodes | 23-24 ms | 77-80 ms |
+| layout, 23 nodes | 13 ms | 13 ms |
+| layout, 73 nodes | 38 ms | 35 ms |
+| layout, 211 nodes | 27 ms | 16 ms |
 
-The layout dump is slower than the Java one. For comparison, `uiautomator dump`
-took about 2.2-2.3 s on the same screens. Through a test gateway over QUIC, a
-layout of about 40 KB took 280 ms (a size request took 150 ms).
+The layout figures are medians of five runs of 40 dumps each, the two agents
+taking turns. On the two small screens they are level: single runs of either
+agent ranged from 10 to 70 ms, more than the difference between them. On the
+large screen the Tigr dump was faster in every run. A dump with a `name=value`
+or `name~regex` filter takes the older, slower path. For comparison,
+`uiautomator dump` took about 2.2-2.6 s on the same screens.
 
 Idle memory of the daemon was 69 MB PSS (Java/Rust) and 77 MB (Tigr), measured
-before the leak fixes. The APK is 2.4 MB (the old one 1.6 MB; `libapp.so` is
+before the leak fixes. The APK is 2.8 MB (the old one 1.6 MB; `libapp.so` is
 stored uncompressed).
 
 ## Limits

@@ -1,0 +1,89 @@
+"""The fast byte writer must give exactly what the str path gives."""
+
+import mem
+import sys
+from app.core.auto.json import quote
+from app.core.auto.json_bytes import Bytes, Text
+from app.core.auto.selector import clean_xml, escape_xml
+
+
+class Tally:
+    failed: int
+
+    def __init__(self):
+        self.failed = 0
+
+
+TALLY = Tally()
+
+
+def check(name: str, ok: bool) -> None:
+    if ok:
+        print("PASS " + name)
+    else:
+        TALLY.failed += 1
+        print("FAIL " + name)
+
+
+def read(out: Bytes) -> str:
+    raw: list[u8] = []
+    for i in range(out.size):
+        raw.append(u8(mem.read_u8(out.data + i)))
+    return raw.decode_utf8()
+
+
+def written(codes: list[int]) -> str:
+    units = mem.alloc(len(codes) * 4 + 2)
+    count = 0
+    for code in codes:
+        if code >= 65536:
+            mem.write_u16(units + count * 2, 55296 + ((code - 65536) >> 10))
+            count += 1
+            mem.write_u16(units + count * 2, 56320 + ((code - 65536) & 1023))
+        else:
+            mem.write_u16(units + count * 2, code)
+        count += 1
+    out = Bytes(4)                       # small, so it has to grow
+    out.value(units, count)
+    text = read(out)
+    out.free()
+    mem.free(units)
+    return text
+
+
+def expected(codes: list[int]) -> str:
+    parts: list[str] = []
+    for code in codes:
+        parts.append(chr(code))
+    whole = quote(escape_xml(clean_xml("".join(parts))))
+    return whole[1:len(whole) - 1]
+
+
+def main() -> None:
+    every: list[int] = []
+    for code in range(1, 300):
+        every.append(code)
+    for code in [2048, 7871, 8209, 8210, 8211, 8212, 55295, 57344, 65533, 65534, 65535, 65536, 128512, 1114111]:
+        every.append(code)
+    check("every kind of character", written(every) == expected(every))
+    quotes: list[int] = []
+    for i in range(500):
+        quotes.append(34)
+    check("longest expansion", written(quotes) == expected(quotes))
+    none: list[int] = []
+    check("empty", written(none) == "")
+    check("lone surrogate", written([65, 55296, 66]) == "A?B")
+
+    out = Bytes(1)
+    label = Text("{\"n\":")
+    out.put(label.data, label.size)
+    out.number(0)
+    out.byte(32)
+    out.number(1234567890)
+    check("literal and numbers", read(out) == "{\"n\":0 1234567890")
+    label.free()
+    out.free()
+    sys.exit(TALLY.failed)
+
+
+main()

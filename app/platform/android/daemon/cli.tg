@@ -119,7 +119,11 @@ def _verb(words: list[str]) -> None:
         print(set_locale(_word(words, 1)))
     elif verb == "-layout":
         commands = Commands()
-        print(commands.reply("layout " + words[1] if len(words) > 1 else "layout"))
+        answer = commands.reply("layout " + words[1] if len(words) > 1 else "layout")
+        if commands.large.data != 0:
+            write_all(1, commands.large.data, commands.large.size)
+            commands.large.free()
+        print(answer)
     elif verb == "-screenshot":
         _screenshot(words)
     elif verb == "-readClipboard":

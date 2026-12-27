@@ -1,0 +1,163 @@
+"""JSON written straight into C memory as UTF-8, for replies too hot to build
+as str: a layout dump spends its time there."""
+
+import mem
+
+
+class Bytes:
+    """A growable C buffer. `data` passes to whoever takes it, else `free`."""
+    data: int
+    size: int
+    capacity: int
+
+    def __init__(self, capacity: int):
+        self.data = mem.alloc(capacity)
+        self.size = 0
+        self.capacity = capacity
+
+    def reserve(self, count: int) -> None:
+        if self.size + count <= self.capacity:
+            return
+        wanted = self.capacity * 2
+        while wanted < self.size + count:
+            wanted *= 2
+        block = mem.alloc(wanted)
+        _copy(block, self.data, self.size)
+        mem.free(self.data)
+        self.data = block
+        self.capacity = wanted
+
+    def byte(self, value: int) -> None:
+        self.reserve(1)
+        mem.write_u8(self.data + self.size, value)
+        self.size += 1
+
+    def put(self, address: int, count: int) -> None:
+        self.reserve(count)
+        _copy(self.data + self.size, address, count)
+        self.size += count
+
+    def number(self, value: int) -> None:
+        """A value of 0 or more, in decimal."""
+        if value >= 10:
+            self.number(value // 10)
+        self.byte(48 + value % 10)
+
+    def free(self) -> None:
+        if self.data != 0:
+            mem.free(self.data)
+            self.data = 0
+
+    def value(self, units: int, count: int) -> None:
+        """`count` UTF-16 units as the inside of a JSON string holding a dump
+        value: the same bytes as quote(escape_xml(clean_xml(text)))."""
+        self.reserve(count * 6)          # the longest is "&quot;" for one unit
+        out = self.data + self.size
+        i = 0
+        while i < count:
+            code = mem.read_u16(units + i * 2)
+            i += 1
+            if 32 <= code < 127:
+                if code == 38:           # &
+                    out = _entity(out, 97, 109, 112, 0)
+                elif code == 60:         # <
+                    out = _entity(out, 108, 116, 0, 0)
+                elif code == 62:         # >
+                    out = _entity(out, 103, 116, 0, 0)
+                elif code == 34:         # "
+                    out = _entity(out, 113, 117, 111, 116)
+                elif code == 39:         # '
+                    out = _entity(out, 97, 112, 111, 115)
+                else:
+                    if code == 92:       # \
+                        mem.write_u8(out, 92)
+                        out += 1
+                    mem.write_u8(out, code)
+                    out += 1
+                continue
+            if code == 9 or code == 10 or code == 13:
+                mem.write_u8(out, 38)
+                mem.write_u8(out + 1, 35)
+                out += 2
+                if code >= 10:
+                    mem.write_u8(out, 49)
+                    out += 1
+                mem.write_u8(out, 57 if code == 9 else 48 + code - 10)
+                mem.write_u8(out + 1, 59)
+                out += 2
+                continue
+            if 55296 <= code < 56320 and i < count:
+                low = mem.read_u16(units + i * 2)
+                if 56320 <= low < 57344:
+                    code = 65536 + ((code - 55296) << 10) + (low - 56320)
+                    i += 1
+            if code < 32 or (55296 <= code < 57344) or code == 65534 or code == 65535:
+                mem.write_u8(out, 63)    # ?
+                out += 1
+            elif code == 8209 or code == 8211 or code == 8212:
+                mem.write_u8(out, 45)    # -
+                out += 1
+            elif code < 128:
+                mem.write_u8(out, code)
+                out += 1
+            elif code < 2048:
+                mem.write_u8(out, 192 | (code >> 6))
+                mem.write_u8(out + 1, 128 | (code & 63))
+                out += 2
+            elif code < 65536:
+                mem.write_u8(out, 224 | (code >> 12))
+                mem.write_u8(out + 1, 128 | ((code >> 6) & 63))
+                mem.write_u8(out + 2, 128 | (code & 63))
+                out += 3
+            else:
+                mem.write_u8(out, 240 | (code >> 18))
+                mem.write_u8(out + 1, 128 | ((code >> 12) & 63))
+                mem.write_u8(out + 2, 128 | ((code >> 6) & 63))
+                mem.write_u8(out + 3, 128 | (code & 63))
+                out += 4
+        self.size = out - self.data
+
+
+def _entity(out: int, a: int, b: int, c: int, d: int) -> int:
+    """"&abcd;" with the unused letters 0; returns the new end."""
+    mem.write_u8(out, 38)
+    out += 1
+    mem.write_u8(out, a)
+    out += 1
+    mem.write_u8(out, b)
+    out += 1
+    if c != 0:
+        mem.write_u8(out, c)
+        out += 1
+    if d != 0:
+        mem.write_u8(out, d)
+        out += 1
+    mem.write_u8(out, 59)
+    return out + 1
+
+
+def _copy(to: int, source: int, count: int) -> None:
+    done = 0
+    while done + 8 <= count:
+        mem.write_u64(to + done, mem.read_u64(source + done))
+        done += 8
+    while done < count:
+        mem.write_u8(to + done, mem.read_u8(source + done))
+        done += 1
+
+
+class Text:
+    """A short constant held as bytes, so writing it builds nothing."""
+    data: int
+    size: int
+
+    def __init__(self, text: str):
+        raw: list[u8] = text.encode_utf8z()
+        self.size = len(raw) - 1
+        self.data = mem.alloc(len(raw))
+        for i in range(self.size):
+            byte = int(raw[i])
+            mem.write_u8(self.data + i, byte)
+
+    def free(self) -> None:
+        mem.free(self.data)

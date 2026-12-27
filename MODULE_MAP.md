@@ -11,6 +11,7 @@ Android calls; everything under `app/platform` does.
 | `app/core/agent/file_policy.tg` | Which paths the gateway may touch: shared storage and /data/local/tmp, without `..`, and never the agent's own pin and key. |
 | `app/core/auto/command.tg` | Parsing request lines and writing replies. |
 | `app/core/auto/gesture.tg` | The path of a human-looking swipe (30 % / 40 % / 30 %). |
+| `app/core/auto/json_bytes.tg` | JSON written straight into C memory as UTF-8, for the layout dump. |
 | `app/core/auto/json.tg` | The little JSON the daemon needs: parsing selectors, writing replies. |
 | `app/core/auto/pieces.tg` | A long str in short pieces: DaoMai 0.2.53 takes quadratic time to step through or encode a long non-ASCII str. |
 | `app/core/auto/selector.tg` | uiautomator2-style selectors and the -layout field filter. They must mean the same as the host's matching: an unknown keyword fails the whole selector, because ignoring it would widen it and tap something else. |
@@ -42,6 +43,7 @@ Android calls; everything under `app/platform` does.
 | `app/platform/android/device/display.tg` | The screen: its size, and a mirror of it read as RGBA pixels. The mirror (a virtual display feeding an ImageReader) is kept between requests, so a second look at the screen costs no capture. `release` drops it. |
 | `app/platform/android/device/input.tg` | Touch and key events injected through the input manager, so they look like the touchscreen and the keyboard. |
 | `app/platform/android/device/installer.tg` | Installs a base APK and its splits through a PackageInstaller session, for ROMs where `pm install-create` is refused. |
+| `app/platform/android/device/layout_fast.tg` | The unfiltered layout dump without a str per node; same bytes as layout.tg's. |
 | `app/platform/android/device/layout.tg` | The screen's accessibility tree through UiAutomation: dump, find, set text. The connection is made on first use and kept; Android allows only one. |
 | `app/platform/android/device/proxy.tg` | `proxy ...`: the router's self-service API, called from the phone because the router only answers the phone's own address. |
 | `app/platform/android/device/settings.tg` | System settings the host asks for: clock and time zone, language, Wi-Fi. |

@@ -9,6 +9,7 @@ from app.core.auto.command import number, three_places, whole, words_of
 from app.platform.android.device.display import Mirror, display_size
 from app.core.vision.find import ColorSpec, Hit, Pixels, Region, find_color, find_images
 from app.platform.android.device.input import key_combo, swipe, touch
+from app.platform.android.device.layout_fast import fast_layout
 from app.platform.android.device.layout import dump_layout, find_nodes, set_text_on, tap_point
 from app.platform.android.device.proxy import proxy
 from app.platform.android.base.shell import run_shell
@@ -91,7 +92,7 @@ class Commands:
             swipe(number(a, 1, 0.0), number(a, 2, 0.0), number(a, 3, 0.0), number(a, 4, 0.0), whole(a, 5, 500), whole(a, 6, 10), number(a, 7, 0.0))
             return "ok"
         if command == "layout":
-            return dump_layout(a[1] if len(a) > 1 else "")
+            return self._layout(a[1] if len(a) > 1 else "")
         if command == "find" or command == "findall" or command == "tap":
             return self._select(command, line[len(command):].strip())
         if command == "settext":
@@ -165,6 +166,13 @@ class Commands:
         region = Region(whole(a, at, 0), whole(a, at + 1, 0), whole(a, at + 2, 0), whole(a, at + 3, 0))
         inside = region.x1 >= 0 and region.y1 >= 0 and region.x2 <= frame.width and region.y2 <= frame.height
         return (inside and region.x1 < region.x2 and region.y1 < region.y2, region)
+
+    def _layout(self, spec: str) -> str:
+        done, reply = fast_layout(spec)
+        if not done:
+            return dump_layout(spec)
+        self.large = reply
+        return ""
 
     def _screenshot(self, a: list[str]) -> str:
         frame = self.screen.frame()
