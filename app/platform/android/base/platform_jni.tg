@@ -1,5 +1,6 @@
 """The process-wide JNI handle and the few JNI calls android.jni does not cover."""
 
+from app.core.auto.pieces import pieces
 import mem
 from android.cmem import c_text
 from android.jni import Jni
@@ -79,15 +80,16 @@ def java_string(jni: Jni, text: str) -> int:
     """A new Java String (a local reference)."""
     units = mem.alloc(len(text) * 4 + 2)
     count = 0
-    for ch in text:
-        code = ord(ch)
-        if code >= 65536:
-            code -= 65536
-            mem.write_u16(units + count * 2, 55296 + (code >> 10))
+    for piece in pieces(text):
+        for ch in piece:
+            code = ord(ch)
+            if code >= 65536:
+                code -= 65536
+                mem.write_u16(units + count * 2, 55296 + (code >> 10))
+                count += 1
+                code = 56320 + (code & 1023)
+            mem.write_u16(units + count * 2, code)
             count += 1
-            code = 56320 + (code & 1023)
-        mem.write_u16(units + count * 2, code)
-        count += 1
     value = _call3(jni.fn(163), jni.env, units, count)               # NewString
     mem.free(units)
     jni.check("NewString")

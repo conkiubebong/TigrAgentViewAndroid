@@ -12,6 +12,7 @@ Android calls; everything under `app/platform` does.
 | `app/core/auto/command.tg` | Parsing request lines and writing replies. |
 | `app/core/auto/gesture.tg` | The path of a human-looking swipe (30 % / 40 % / 30 %). |
 | `app/core/auto/json.tg` | The little JSON the daemon needs: parsing selectors, writing replies. |
+| `app/core/auto/pieces.tg` | A long str in short pieces: DaoMai 0.2.53 takes quadratic time to step through or encode a long non-ASCII str. |
 | `app/core/auto/selector.tg` | uiautomator2-style selectors and the -layout field filter. They must mean the same as the host's matching: an unknown keyword fails the whole selector, because ignoring it would widen it and tap something else. |
 | `app/core/help/commands.tg` | The adb commands the app's screen lists: (title, description, command). |
 | `app/core/install/splits.tg` | Which APKs of a bundle (.xapk, .apkm, .apks) belong to this phone. A bundle carries splits for every configuration: of each ABI and screen density set only one may be installed; base, feature and language splits all stay. |

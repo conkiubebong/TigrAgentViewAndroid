@@ -9,14 +9,18 @@ _MIN_INT = -9223372036854775807 - 1
 
 
 def text_bytes(text: str) -> list[int]:
-    """DaoMai 0.2.53 on ARM64 encodes a string made with `+` in quadratic
-    time, so large texts must come from `join`."""
-    raw: list[u8] = text.encode_utf8z()
+    """UTF-8. A piece at a time: on ARM64 DaoMai can take quadratic time to
+    encode a long string in one call, however it was built."""
     out: list[int] = []
-    for i in range(len(raw) - 1):
-        out.append(int(raw[i]))
+    size = len(text)
+    at = 0
+    while at < size:
+        piece = text[at:at + 512]
+        raw: list[u8] = piece.encode_utf8z()
+        for i in range(len(raw) - 1):
+            out.append(int(raw[i]))
+        at += 512
     return out
-
 
 def bytes_text(data: list[int]) -> str:
     """UTF-8; raises ValueError on bad bytes."""

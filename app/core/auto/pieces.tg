@@ -1,0 +1,14 @@
+"""A long str in short pieces: DaoMai 0.2.53 takes quadratic time to step
+through or encode a long non-ASCII str (quoting 29 KB took 800 ms)."""
+
+_CHARS = 512
+
+
+def pieces(text: str) -> list[str]:
+    out: list[str] = []
+    size = len(text)
+    at = 0
+    while at < size:
+        out.append(text[at:at + _CHARS])
+        at += _CHARS
+    return out

@@ -105,17 +105,29 @@ def write_all(fd: int, data: int, size: int) -> bool:
     return True
 
 
+_ENCODE_CHARS = 512
+
+
 def write_line(fd: int, text: str) -> bool:
-    raw: list[u8] = (text + "\n").encode_utf8z()
-    size = len(raw) - 1
-    block = mem.alloc(size)
-    for i in range(size):
-        byte = int(raw[i])
-        mem.write_u8(block + i, byte)
-    ok = write_all(fd, block, size)
+    """A piece at a time: on ARM64 DaoMai can take quadratic time to encode a
+    long string (a 40 KB layout dump cost 700 ms in one call)."""
+    size = len(text)
+    block = mem.alloc(_ENCODE_CHARS * 4 + 1)
+    at = 0
+    ok = True
+    while ok and at <= size:
+        piece = text[at:at + _ENCODE_CHARS]
+        at += _ENCODE_CHARS
+        if at > size:
+            piece += "\n"
+        raw: list[u8] = piece.encode_utf8z()
+        count = len(raw) - 1
+        for i in range(count):
+            byte = int(raw[i])
+            mem.write_u8(block + i, byte)
+        ok = write_all(fd, block, count)
     mem.free(block)
     return ok
-
 
 @extern("C", dll="libc.so")
 def poll(entries: int, count: u64, timeout: i32) -> i32:

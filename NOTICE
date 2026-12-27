@@ -1,4 +1,5 @@
 TigrAgentViewAndroid
+Copyright (c) 2026 conkiubebong
 
 The video, audio and control server speaks the protocol of scrcpy and ports
 parts of its behaviour to Tigr.

@@ -1,5 +1,6 @@
 """The little JSON the daemon needs: parsing selectors, writing replies."""
 
+from app.core.auto.pieces import pieces
 JSON_STRING = 0
 JSON_OTHER = 1        # number, true, false, null: kept as written
 JSON_OBJECT = 2
@@ -28,8 +29,9 @@ class _Reader:
 
     def __init__(self, source: str):
         self.chars = []
-        for ch in source:
-            self.chars.append(ch)
+        for piece in pieces(source):
+            for ch in piece:
+                self.chars.append(ch)
         self.at = 0
         self.depth = 0
 
@@ -147,19 +149,20 @@ def parse_json(source: str) -> Json:
 def quote(text: str) -> str:
     """A JSON string literal, quotes included."""
     parts: list[str] = ["\""]
-    for ch in text:
-        code = ord(ch)
-        if ch == "\"" or ch == "\\":
-            parts.append("\\" + ch)
-        elif code >= 32:
-            parts.append(ch)
-        elif code == 10:
-            parts.append("\\n")
-        elif code == 13:
-            parts.append("\\r")
-        elif code == 9:
-            parts.append("\\t")
-        else:
-            parts.append("\\u00" + _HEX[code >> 4] + _HEX[code & 15])
+    for piece in pieces(text):
+        for ch in piece:
+            code = ord(ch)
+            if ch == "\"" or ch == "\\":
+                parts.append("\\" + ch)
+            elif code >= 32:
+                parts.append(ch)
+            elif code == 10:
+                parts.append("\\n")
+            elif code == 13:
+                parts.append("\\r")
+            elif code == 9:
+                parts.append("\\t")
+            else:
+                parts.append("\\u00" + _HEX[code >> 4] + _HEX[code & 15])
     parts.append("\"")
     return "".join(parts)

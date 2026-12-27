@@ -1,6 +1,7 @@
 """Bytes and text in native memory, and a growable byte queue."""
 
 import mem
+from app.core.protocol.wire import text_bytes
 
 
 @extern("C", dll="libc.so", name="memcpy")
@@ -76,12 +77,7 @@ def c_text_at(address: int, limit: int) -> str:
 
 
 def utf8(text: str) -> list[int]:
-    raw: list[u8] = text.encode_utf8z()
-    out: list[int] = []
-    for i in range(len(raw) - 1):
-        out.append(int(raw[i]))
-    return out
-
+    return text_bytes(text)
 
 def text_of_bytes(values: list[int]) -> str:
     block = block_of(values)

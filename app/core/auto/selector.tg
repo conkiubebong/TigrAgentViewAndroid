@@ -3,6 +3,7 @@
 They must mean the same as the host's matching: an unknown keyword fails the
 whole selector, because ignoring it would widen it and tap something else."""
 
+from app.core.auto.pieces import pieces
 from app.core.auto.json import JSON_ARRAY, JSON_OBJECT, Json, parse_json
 
 MATCH_EQUALS = 0
@@ -140,36 +141,38 @@ def parse_filters(options: str) -> list[Filter]:
 def clean_xml(text: str) -> str:
     """Characters XML cannot carry become '?'."""
     parts: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        fine = code == 9 or code == 10 or code == 13 or (32 <= code < 55296) or (57344 <= code < 65534) or code >= 65536
-        parts.append(ch if fine else "?")
+    for piece in pieces(text):
+        for ch in piece:
+            code = ord(ch)
+            fine = code == 9 or code == 10 or code == 13 or (32 <= code < 55296) or (57344 <= code < 65534) or code >= 65536
+            parts.append(ch if fine else "?")
     return "".join(parts)
 
 
 def escape_xml(text: str) -> str:
     """The escaping of dump values; the dash variants become '-'."""
     parts: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if code == 8209 or code == 8211 or code == 8212:
-            parts.append("-")
-        elif ch == "&":
-            parts.append("&amp;")
-        elif ch == "<":
-            parts.append("&lt;")
-        elif ch == ">":
-            parts.append("&gt;")
-        elif ch == "\"":
-            parts.append("&quot;")
-        elif ch == "'":
-            parts.append("&apos;")
-        elif code == 10:
-            parts.append("&#10;")
-        elif code == 13:
-            parts.append("&#13;")
-        elif code == 9:
-            parts.append("&#9;")
-        else:
-            parts.append(ch)
+    for piece in pieces(text):
+        for ch in piece:
+            code = ord(ch)
+            if code == 8209 or code == 8211 or code == 8212:
+                parts.append("-")
+            elif ch == "&":
+                parts.append("&amp;")
+            elif ch == "<":
+                parts.append("&lt;")
+            elif ch == ">":
+                parts.append("&gt;")
+            elif ch == "\"":
+                parts.append("&quot;")
+            elif ch == "'":
+                parts.append("&apos;")
+            elif code == 10:
+                parts.append("&#10;")
+            elif code == 13:
+                parts.append("&#13;")
+            elif code == 9:
+                parts.append("&#9;")
+            else:
+                parts.append(ch)
     return "".join(parts)

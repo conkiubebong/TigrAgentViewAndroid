@@ -1,6 +1,6 @@
 import sys
 from app.core.protocol.gateway import *
-from app.core.protocol.wire import Fields, Writer, put_varint
+from app.core.protocol.wire import Fields, Writer, bytes_text, put_varint, text_bytes
 
 
 class Tally:
@@ -93,7 +93,19 @@ def check_bad_input() -> None:
     check("bad bytes are refused", refused == 5)
 
 
+def check_long_text() -> None:
+    # longer than one encoding piece, with characters of 2, 3 and 4 bytes
+    text = "a" * 511 + chr(233) + chr(7871) + chr(128512) + "z" * 600
+    raw: list[u8] = text.encode_utf8z()
+    encoded = text_bytes(text)
+    same = len(encoded) == len(raw) - 1
+    for i in range(len(encoded)):
+        same = same and encoded[i] == int(raw[i])
+    check("long text is encoded whole", same and bytes_text(encoded) == text)
+
+
 def main() -> None:
+    check_long_text()
     check_wire()
     check_envelope()
     check_framing()
