@@ -11,11 +11,14 @@ Working:
 - video, audio and control server (`com.genymobile.scrcpy.Server`), speaking
   the scrcpy protocol
 
-- gateway agent (`lib/arm64-v8a/libdaomai_agent.so`, `agent/main.tg`), so far over
-  TLS/TCP only: hello, device key, heartbeat, ping, `shell`, `auto`, `ls`, `rm`, `mkdir`
+- gateway agent (`lib/arm64-v8a/libdaomai_agent.so`, `agent/main.tg`): QUIC to
+  the gateway with video (main and large view), sound, input, clipboard, screen
+  size, RPC (`shell`, `auto`, `ls`, `rm`, `mkdir`), `exec`, upload, download and
+  the router proxy subcommands; TLS/TCP (control and RPC only) while UDP is blocked
 
-Not ported from the Rust agent yet: QUIC, video and audio upload, file streams
-(push, pull, exec) and screen size. A phone connected by this agent shows no picture.
+The QUIC v1 client is part of this repository (`app/core/quic`,
+`app/platform/linux/quic`); TLS comes from `tigr_tls`, with the changes in
+`tools/patches`.
 
 ## Build
 
@@ -34,10 +37,12 @@ module (`-TigrAndroid <path>`). Without `-Keystore` a debug key is used.
 .\test\ui\smoke.ps1 -Serial <phone>               # daemon
 .\test\ui\layout.ps1 -Serial <phone>              # layout and selectors
 .\test\ui\stream.ps1 -Serial <phone> -Checks -Audio   # video, audio, control
-.\test\agent\gateway.ps1 -Serial <phone>               # agent against the Rust gateway in WSL
+.\test\agent\gateway.ps1 -Serial <phone> [-Quic]       # agent against the gateway in WSL
+.\test\agent\quic_check.ps1 -Serial <phone>            # QUIC handshakes and sound
 ```
 
-Use a test phone: the UI tests touch the screen. They do not replace an
-installed `com.daomai.agent`.
+Use a test phone: the UI tests touch the screen, and the gateway applies its
+screen size setting to the phone. They do not replace an installed
+`com.daomai.agent`.
 
 Licensed under Apache-2.0; see `NOTICE`.
