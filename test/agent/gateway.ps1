@@ -30,7 +30,7 @@ if ($Quic) {
     $relayPc = Start-Process wsl -ArgumentList "-d $Distro -e python3 $inWsl/test/agent/udp_relay.py $RelayPort $QuicPort" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\relay.log"
     $agentPort = $RelayPort
 }
-$run = "mkdir -p /tmp/tigr-gateway-test && cd $GatewayDir && DAOMAI_DATA_DIR=/tmp/tigr-gateway-test DAOMAI_TLS_DIR=/tmp/tigr-gateway-test DAOMAI_TOKEN=$secret DAOMAI_PASSWORD=$secret DAOMAI_HTTP=127.0.0.1:$HttpPort exec ./target/release/daomai-gateway --quic-port $QuicPort"
+$run = "rm -rf /tmp/tigr-gateway-test && mkdir -p /tmp/tigr-gateway-test && cd $GatewayDir && DAOMAI_DATA_DIR=/tmp/tigr-gateway-test DAOMAI_TLS_DIR=/tmp/tigr-gateway-test DAOMAI_TOKEN=$secret DAOMAI_PASSWORD=$secret DAOMAI_HTTP=127.0.0.1:$HttpPort exec ./target/release/daomai-gateway --quic-port $QuicPort"
 $gateway = Start-Process wsl -ArgumentList "-d $Distro -e bash -lc `"$run`"" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$work\gateway.log" -RedirectStandardError "$work\gateway.err"
 $agent = $null
 try {
