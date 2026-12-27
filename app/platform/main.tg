@@ -5,6 +5,7 @@ from android.cmem import c_text
 from android.jni import Jni
 from android.log import log_error
 from cli import run
+from components import register_components
 from platform_jni import JNI, register, strings
 
 _JNI_VERSION_1_6 = 65542
@@ -34,6 +35,7 @@ def _load(vm: int) -> i32:
     JNI.env = out[0]
     main = callback_address(_main)
     register(JNI, "com/daomai/agent/Main", ["main"], ["([Ljava/lang/String;)V"], [main])
+    register_components()
     return i32(_JNI_VERSION_1_6)
 
 

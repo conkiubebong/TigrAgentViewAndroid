@@ -4,13 +4,43 @@ import fs
 import sys
 from dex import *
 
+_PACKAGE = "Lcom/daomai/agent/"
+_RECEIVER = "Landroid/content/BroadcastReceiver;"
+
+
+def _class(name: str, parent: str, load: int) -> DexClass:
+    cls = DexClass(_PACKAGE + name + ";", parent)
+    cls.methods.append(DexMethod("<clinit>", "V", [], STATIC | CONSTRUCTOR, load))
+    cls.methods.append(DexMethod("<init>", "V", [], PUBLIC | CONSTRUCTOR, SUPER_INIT))
+    return cls
+
+
+def _method(cls: DexClass, name: str, ret: str, params: list[str]) -> None:
+    cls.methods.append(DexMethod(name, ret, params, PUBLIC, NATIVE))
+
+
+def _receiver(name: str) -> DexClass:
+    cls = _class(name, _RECEIVER, LOAD_INSTALLED)
+    _method(cls, "onReceive", "V", ["Landroid/content/Context;", "Landroid/content/Intent;"])
+    return cls
+
 
 def _classes() -> list[DexClass]:
-    main = DexClass("Lcom/daomai/agent/Main;", "Ljava/lang/Object;")
-    main.methods.append(DexMethod("<clinit>", "V", [], STATIC | CONSTRUCTOR, LOAD_CLASSPATH))
-    main.methods.append(DexMethod("<init>", "V", [], PUBLIC | CONSTRUCTOR, SUPER_INIT))
+    main = _class("Main", "Ljava/lang/Object;", LOAD_CLASSPATH)
     main.methods.append(DexMethod("main", "V", ["[Ljava/lang/String;"], PUBLIC | STATIC, NATIVE))
-    return [main]
+
+    activity = _class("MainActivity", "Landroid/app/Activity;", LOAD_INSTALLED)
+    _method(activity, "onCreate", "V", ["Landroid/os/Bundle;"])
+    flash = _class("DMFlash", "Landroid/app/Activity;", LOAD_INSTALLED)
+    _method(flash, "onCreate", "V", ["Landroid/os/Bundle;"])
+
+    keyboard = _class("DaoMaiIME", "Landroid/inputmethodservice/InputMethodService;", LOAD_INSTALLED)
+    _method(keyboard, "onCreate", "V", [])
+    _method(keyboard, "onCreateInputView", "Landroid/view/View;", [])
+    _method(keyboard, "onDestroy", "V", [])
+
+    return [main, activity, flash, keyboard, _receiver("ImeReceiver"), _receiver("DMFlashReceiver"),
+            _receiver("WallpaperReceiver"), _receiver("AdminReceiver")]
 
 
 def run() -> None:

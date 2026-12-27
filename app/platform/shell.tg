@@ -1,0 +1,39 @@
+"""Running a shell command and reading what it prints."""
+
+import mem
+from android.cmem import c_text
+
+
+@extern("C", dll="libc.so")
+def popen(command: int, mode: int) -> int:
+    pass
+
+@extern("C", dll="libc.so")
+def fread(buffer: int, size: usize, count: usize, stream: int) -> usize:
+    pass
+
+@extern("C", dll="libc.so")
+def pclose(stream: int) -> i32:
+    pass
+
+
+def run_shell(command: str) -> tuple[int, str]:
+    """(exit status, stdout and stderr) of `sh -c command`; -1 when it cannot start."""
+    line = c_text(command + " 2>&1")
+    mode = c_text("r")
+    stream = popen(line, mode)
+    mem.free(line)
+    mem.free(mode)
+    if stream == 0:
+        return (-1, "")
+    chunk = mem.alloc(4096)
+    raw: list[u8] = []
+    while True:
+        got = int(fread(chunk, usize(1), usize(4096), stream))
+        if got == 0 or len(raw) > 1048576:
+            break
+        for i in range(got):
+            raw.append(u8(mem.read_u8(chunk + i)))
+    mem.free(chunk)
+    status = int(pclose(stream))
+    return ((status >> 8) & 255, raw.decode_utf8())

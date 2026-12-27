@@ -1,0 +1,394 @@
+"""The installed app's components: torch, numbered wallpaper, keyboard."""
+
+from android.jni import Jni, jfloat
+from android.log import log_error
+from platform_jni import JNI, java_string, register, text_of
+
+_PACKAGE = "com/daomai/agent/"
+_CONTEXT = "android/content/Context"
+_INTENT = "android/content/Intent"
+_ACTIVITY = "android/app/Activity"
+_IME = "android/inputmethodservice/InputMethodService"
+_CHARACTERISTICS = "android/hardware/camera2/CameraCharacteristics"
+_CONNECTION = "android/view/inputmethod/InputConnection"
+_LAYOUT = "android/widget/RelativeLayout"
+_IME_ACTIONS = ["ADB_INPUT_TEXT", "ADB_INPUT_CHARS", "ADB_INPUT_CODE", "ADB_INPUT_MCODE",
+                "ADB_EDITOR_CODE", "ADB_INPUT_B64", "ADB_CLEAR_TEXT", "ADB_INPUT_TOAST"]
+_BANNER = "Đào Mai Tool V1.0.2 | fb.com/daomai.tool"
+
+
+class Keyboard:
+    service: int          # global references while the keyboard service lives
+    receiver: int
+
+    def __init__(self):
+        self.service = 0
+        self.receiver = 0
+
+
+KEYBOARD = Keyboard()
+
+
+def _extra(intent: int, name: str) -> int:
+    """A String extra as a Java reference; 0 when absent."""
+    return JNI.call(intent, _INTENT, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;", [java_string(JNI, name)])
+
+
+def _application(context: int) -> int:
+    return JNI.call(context, _CONTEXT, "getApplicationContext", "()Landroid/content/Context;", [])
+
+
+# ── torch ────────────────────────────────────────────────────────────────────
+
+def _flash_camera(manager: int) -> int:
+    """The id (a Java String) of the camera with a flash, back one preferred; 0 when none."""
+    ids = JNI.call(manager, "android/hardware/camera2/CameraManager", "getCameraIdList", "()[Ljava/lang/String;", [])
+    has_key = JNI.static_object(_CHARACTERISTICS, "FLASH_INFO_AVAILABLE", "L" + _CHARACTERISTICS + "$Key;")
+    facing_key = JNI.static_object(_CHARACTERISTICS, "LENS_FACING", "L" + _CHARACTERISTICS + "$Key;")
+    get = "(L" + _CHARACTERISTICS + "$Key;)Ljava/lang/Object;"
+    fallback = 0
+    for i in range(JNI.array_length(ids)):
+        camera = JNI.element(ids, i)
+        traits = JNI.call(manager, "android/hardware/camera2/CameraManager", "getCameraCharacteristics",
+                          "(Ljava/lang/String;)L" + _CHARACTERISTICS + ";", [camera])
+        has = JNI.call(traits, _CHARACTERISTICS, "get", get, [has_key])
+        if has == 0 or not JNI.call_bool(has, "java/lang/Boolean", "booleanValue", "()Z", []):
+            continue
+        facing = JNI.call(traits, _CHARACTERISTICS, "get", get, [facing_key])
+        if facing != 0 and JNI.call_int(facing, "java/lang/Integer", "intValue", "()I", []) == 1:
+            return camera
+        if fallback == 0:
+            fallback = camera
+    return fallback
+
+
+def _set_torch(context: int, on: bool) -> str:
+    manager = JNI.call(context, _CONTEXT, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", [java_string(JNI, "camera")])
+    if manager == 0:
+        return "err: no CameraManager"
+    try:
+        camera = _flash_camera(manager)
+        known = camera != 0
+        if not known:
+            camera = java_string(JNI, "0")
+        try:
+            JNI.call_void(manager, "android/hardware/camera2/CameraManager", "setTorchMode", "(Ljava/lang/String;Z)V",
+                          [camera, 1 if on else 0])
+        except RuntimeError:
+            if not known:
+                return "no-flash"
+            raise
+        return "ok"
+    except RuntimeError as error:
+        return "err: " + str(error).replace("\"", "'")
+
+
+def _torch_request(context: int, intent: int) -> str:
+    mode = text_of(JNI, _extra(intent, "flash"))
+    if mode != "on" and mode != "off":
+        return "err: flash extra must be on|off"
+    return _set_torch(_application(context), mode == "on")
+
+
+# ── wallpaper ────────────────────────────────────────────────────────────────
+
+def _draw_label(width: int, height: int, label: str) -> int:
+    """A light red bitmap with `label` big, white and centred."""
+    bitmap_class = "android/graphics/Bitmap"
+    config = JNI.static_object(bitmap_class + "$Config", "ARGB_8888", "Landroid/graphics/Bitmap$Config;")
+    bitmap = JNI.call_static(bitmap_class, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;",
+                             [width, height, config])
+    canvas = JNI.new("android/graphics/Canvas", "(Landroid/graphics/Bitmap;)V", [bitmap])
+    JNI.call_void(canvas, "android/graphics/Canvas", "drawColor", "(I)V", [-1871501])     # 0xFFE57373
+    paint_class = "android/graphics/Paint"
+    paint = JNI.new(paint_class, "(I)V", [1])                                            # anti-alias
+    JNI.call_void(paint, paint_class, "setColor", "(I)V", [-1])
+    align = JNI.static_object(paint_class + "$Align", "CENTER", "Landroid/graphics/Paint$Align;")
+    JNI.call_void(paint, paint_class, "setTextAlign", "(Landroid/graphics/Paint$Align;)V", [align])
+    base = JNI.static_object("android/graphics/Typeface", "DEFAULT", "Landroid/graphics/Typeface;")
+    bold = JNI.call_static("android/graphics/Typeface", "create",
+                           "(Landroid/graphics/Typeface;I)Landroid/graphics/Typeface;", [base, 1])
+    JNI.call(paint, paint_class, "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;", [bold])
+    size = float(height) * 0.4
+    JNI.call_void(paint, paint_class, "setTextSize", "(F)V", [jfloat(size)])
+    text = java_string(JNI, label)
+    bounds = JNI.new("android/graphics/Rect", "()V", [])
+    measure = "(Ljava/lang/String;IILandroid/graphics/Rect;)V"
+    units = JNI.call_int(text, "java/lang/String", "length", "()I", [])
+    JNI.call_void(paint, paint_class, "getTextBounds", measure, [text, 0, units, bounds])
+    wide = JNI.get_int(bounds, "android/graphics/Rect", "right") - JNI.get_int(bounds, "android/graphics/Rect", "left")
+    widest = float(width) * 0.72
+    if wide > 0 and float(wide) > widest:
+        JNI.call_void(paint, paint_class, "setTextSize", "(F)V", [jfloat(size * widest / float(wide))])
+        JNI.call_void(paint, paint_class, "getTextBounds", measure, [text, 0, units, bounds])
+    middle = JNI.get_int(bounds, "android/graphics/Rect", "top") + JNI.get_int(bounds, "android/graphics/Rect", "bottom")
+    x = jfloat(float(width) / 2.0)
+    y = jfloat(float(height) / 2.0 - float(middle) / 2.0)
+    JNI.call_void(canvas, "android/graphics/Canvas", "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V", [text, x, y, paint])
+    return bitmap
+
+
+def _set_wallpaper(context: int, label: str) -> None:
+    manager = JNI.call(context, _CONTEXT, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", [java_string(JNI, "window")])
+    display = JNI.call(manager, "android/view/WindowManager", "getDefaultDisplay", "()Landroid/view/Display;", [])
+    metrics = JNI.new("android/util/DisplayMetrics", "()V", [])
+    JNI.call_void(display, "android/view/Display", "getRealMetrics", "(Landroid/util/DisplayMetrics;)V", [metrics])
+    width = JNI.get_int(metrics, "android/util/DisplayMetrics", "widthPixels")
+    height = JNI.get_int(metrics, "android/util/DisplayMetrics", "heightPixels")
+    if width <= 0 or height <= 0:
+        return
+    text = label.strip()
+    bitmap = _draw_label(width, height, text if len(text) > 0 else "0")
+    wallpaper = JNI.call_static("android/app/WallpaperManager", "getInstance",
+                                "(Landroid/content/Context;)Landroid/app/WallpaperManager;", [context])
+    JNI.call_void(wallpaper, "android/app/WallpaperManager", "setBitmap", "(Landroid/graphics/Bitmap;)V", [bitmap])
+    JNI.call_void(bitmap, "android/graphics/Bitmap", "recycle", "()V", [])
+
+
+# ── keyboard ─────────────────────────────────────────────────────────────────
+
+def _key(down_time: int, key: int, meta: int) -> int:
+    # key DOWN only, FLAG_SOFT_KEYBOARD | FLAG_KEEP_TOUCH_MODE, keyboard source
+    return JNI.new("android/view/KeyEvent", "(JJIIIIIIII)V", [down_time, down_time, 0, key, 0, meta, 0, 0, 6, 257])
+
+
+def _commit(connection: int, text: int) -> None:
+    JNI.call_bool(connection, _CONNECTION, "commitText", "(Ljava/lang/CharSequence;I)Z", [text, 1])
+
+
+def _send_key(connection: int, event: int) -> None:
+    JNI.call_bool(connection, _CONNECTION, "sendKeyEvent", "(Landroid/view/KeyEvent;)Z", [event])
+
+
+def _int_extra(intent: int, name: str) -> int:
+    return JNI.call_int(intent, _INTENT, "getIntExtra", "(Ljava/lang/String;I)I", [java_string(JNI, name), -1])
+
+
+def _meta_codes(connection: int, codes: str) -> None:
+    """`meta,key[,meta,key...]`; a meta of `a+b` is the two flags together."""
+    parts = codes.split(",")
+    i = 0
+    while i + 1 < len(parts):
+        meta = 0
+        for flag in parts[i].split("+"):
+            meta |= int(flag)
+        key = int(parts[i + 1])
+        _send_key(connection, _key(0, key, meta))
+        i += 2
+
+
+def _clear(connection: int) -> None:
+    request = JNI.new("android/view/inputmethod/ExtractedTextRequest", "()V", [])
+    extracted = JNI.call(connection, _CONNECTION, "getExtractedText",
+                         "(Landroid/view/inputmethod/ExtractedTextRequest;I)Landroid/view/inputmethod/ExtractedText;", [request, 0])
+    if extracted == 0:
+        return
+    holder = JNI.object_field(extracted, "android/view/inputmethod/ExtractedText", "text", "Ljava/lang/CharSequence;")
+    if holder == 0:
+        return
+    length = JNI.call_int(holder, "java/lang/CharSequence", "length", "()I", [])
+    if length > 0:
+        JNI.call_bool(connection, _CONNECTION, "deleteSurroundingText", "(II)Z", [length, length])
+
+
+def _ime_message(context: int, intent: int) -> None:
+    action = text_of(JNI, JNI.call(intent, _INTENT, "getAction", "()Ljava/lang/String;", []))
+    if action == "ADB_INPUT_TOAST":
+        message = _extra(intent, "msg")
+        if message != 0:
+            toast = JNI.call_static("android/widget/Toast", "makeText",
+                                    "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;", [context, message, 1])
+            JNI.call_void(toast, "android/widget/Toast", "show", "()V", [])
+        return
+    if KEYBOARD.service == 0:
+        return
+    connection = JNI.call(KEYBOARD.service, _IME, "getCurrentInputConnection", "()Landroid/view/inputmethod/InputConnection;", [])
+    if connection == 0:
+        return
+    if action == "ADB_INPUT_TEXT":
+        message = _extra(intent, "msg")
+        if message != 0:
+            _commit(connection, message)
+        codes = _extra(intent, "mcode")
+        if codes != 0:
+            _meta_codes(connection, text_of(JNI, codes))
+    elif action == "ADB_INPUT_B64":
+        data = _extra(intent, "msg")
+        if data != 0:
+            raw = JNI.call_static("android/util/Base64", "decode", "(Ljava/lang/String;I)[B", [data, 0])
+            text = JNI.new("java/lang/String", "([BLjava/lang/String;)V", [raw, java_string(JNI, "UTF-8")])
+            _commit(connection, text)
+    elif action == "ADB_INPUT_CHARS":
+        chars = JNI.call(intent, _INTENT, "getIntArrayExtra", "(Ljava/lang/String;)[I", [java_string(JNI, "chars")])
+        if chars != 0:
+            text = JNI.new("java/lang/String", "([III)V", [chars, 0, JNI.array_length(chars)])
+            _commit(connection, text)
+    elif action == "ADB_INPUT_CODE":
+        code = _int_extra(intent, "code")
+        if code != -1:
+            _send_key(connection, JNI.new("android/view/KeyEvent", "(II)V", [0, code]))
+    elif action == "ADB_EDITOR_CODE":
+        code = _int_extra(intent, "code")
+        if code != -1:
+            JNI.call_bool(connection, _CONNECTION, "performEditorAction", "(I)Z", [code])
+    elif action == "ADB_CLEAR_TEXT":
+        _clear(connection)
+
+
+def _keyboard_view(service: int) -> int:
+    layout = JNI.new(_LAYOUT, "(Landroid/content/Context;)V", [service])
+    wide = JNI.new(_LAYOUT + "$LayoutParams", "(II)V", [-1, -2])          # match parent, wrap
+    JNI.call_void(layout, "android/view/View", "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V", [wide])
+    JNI.call_void(layout, "android/view/View", "setBackgroundColor", "(I)V", [-45233])    # 0xFFFF4F4F
+    label = JNI.new("android/widget/TextView", "(Landroid/content/Context;)V", [service])
+    centred = JNI.new(_LAYOUT + "$LayoutParams", "(II)V", [-2, -2])
+    JNI.call_void(centred, _LAYOUT + "$LayoutParams", "addRule", "(II)V", [13, -1])     # CENTER_IN_PARENT
+    JNI.call_void(label, "android/view/View", "setLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)V", [centred])
+    JNI.call_void(label, "android/widget/TextView", "setText", "(Ljava/lang/CharSequence;)V", [java_string(JNI, _BANNER)])
+    JNI.call_void(label, "android/widget/TextView", "setTextColor", "(I)V", [-1])
+    JNI.call_void(layout, "android/view/ViewGroup", "addView", "(Landroid/view/View;)V", [label])
+    return layout
+
+
+def _keyboard_started(service: int) -> None:
+    JNI.call_super(service, _IME, "onCreate", "()V", [])
+    if KEYBOARD.receiver != 0:
+        return
+    KEYBOARD.service = JNI.global_ref(service)
+    filter = JNI.new("android/content/IntentFilter", "()V", [])
+    for action in _IME_ACTIONS:
+        JNI.call_void(filter, "android/content/IntentFilter", "addAction", "(Ljava/lang/String;)V", [java_string(JNI, action)])
+    receiver = JNI.new(_PACKAGE + "ImeReceiver", "()V", [])
+    KEYBOARD.receiver = JNI.global_ref(receiver)
+    permission = java_string(JNI, "android.permission.WRITE_SECURE_SETTINGS")
+    head = "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;"
+    if JNI.static_int("android/os/Build$VERSION", "SDK_INT") >= 33:
+        JNI.call(service, _CONTEXT, "registerReceiver", head + "I)Landroid/content/Intent;", [receiver, filter, permission, 0, 2])
+    else:
+        JNI.call(service, _CONTEXT, "registerReceiver", head + ")Landroid/content/Intent;", [receiver, filter, permission, 0])
+
+
+# ── callbacks ────────────────────────────────────────────────────────────────
+
+@callback("C")
+def _flash_activity(env: int, this: int, state: int) -> None:
+    JNI.env = env
+    try:
+        JNI.call_super(this, _ACTIVITY, "onCreate", "(Landroid/os/Bundle;)V", [state])
+        intent = JNI.call(this, _ACTIVITY, "getIntent", "()Landroid/content/Intent;", [])
+        if intent != 0:
+            result = _torch_request(this, intent)
+            if result != "ok":
+                log_error("flash: " + result)
+        JNI.call_void(this, _ACTIVITY, "finish", "()V", [])
+    except Exception as error:
+        log_error("flash: " + str(error))
+
+
+@callback("C")
+def _main_activity(env: int, this: int, state: int) -> None:
+    JNI.env = env
+    try:
+        JNI.call_super(this, _ACTIVITY, "onCreate", "(Landroid/os/Bundle;)V", [state])
+        label = JNI.new("android/widget/TextView", "(Landroid/content/Context;)V", [this])
+        JNI.call_void(label, "android/widget/TextView", "setText", "(Ljava/lang/CharSequence;)V", [java_string(JNI, _BANNER)])
+        JNI.call_void(label, "android/view/View", "setPadding", "(IIII)V", [48, 96, 48, 48])
+        JNI.call_void(this, _ACTIVITY, "setContentView", "(Landroid/view/View;)V", [label])
+    except Exception as error:
+        log_error("activity: " + str(error))
+
+
+@callback("C")
+def _flash_receiver(env: int, this: int, context: int, intent: int) -> None:
+    JNI.env = env
+    try:
+        result = _torch_request(context, intent)
+        receiver = "android/content/BroadcastReceiver"
+        JNI.call_void(this, receiver, "setResultCode", "(I)V", [1 if result == "ok" else 2])
+        JNI.call_void(this, receiver, "setResultData", "(Ljava/lang/String;)V", [java_string(JNI, result)])
+    except Exception as error:
+        log_error("flash: " + str(error))
+
+
+@callback("C")
+def _wallpaper_receiver(env: int, this: int, context: int, intent: int) -> None:
+    JNI.env = env
+    try:
+        _set_wallpaper(context, text_of(JNI, _extra(intent, "label")))
+    except Exception as error:
+        log_error("wallpaper: " + str(error))
+
+
+@callback("C")
+def _sink_receiver(env: int, this: int, context: int, intent: int) -> None:
+    pass
+
+
+@callback("C")
+def _ime_receiver(env: int, this: int, context: int, intent: int) -> None:
+    JNI.env = env
+    try:
+        _ime_message(context, intent)
+    except Exception as error:
+        log_error("keyboard message: " + str(error))
+
+
+@callback("C")
+def _ime_create(env: int, this: int) -> None:
+    JNI.env = env
+    try:
+        _keyboard_started(this)
+    except Exception as error:
+        log_error("keyboard: " + str(error))
+
+
+@callback("C")
+def _ime_view(env: int, this: int) -> int:
+    JNI.env = env
+    try:
+        return _keyboard_view(this)
+    except Exception as error:
+        log_error("keyboard view: " + str(error))
+        return 0
+
+
+@callback("C")
+def _ime_destroy(env: int, this: int) -> None:
+    JNI.env = env
+    try:
+        if KEYBOARD.receiver != 0:
+            JNI.call_void(this, _CONTEXT, "unregisterReceiver", "(Landroid/content/BroadcastReceiver;)V", [KEYBOARD.receiver])
+            JNI.drop_global(KEYBOARD.receiver)
+            JNI.drop_global(KEYBOARD.service)
+            KEYBOARD.receiver = 0
+            KEYBOARD.service = 0
+        JNI.call_super(this, _IME, "onDestroy", "()V", [])
+    except Exception as error:
+        log_error("keyboard stop: " + str(error))
+
+
+def _bind(name: str, method: str, signature: str, function: int) -> None:
+    register(JNI, _PACKAGE + name, [method], [signature], [function])
+
+
+def register_components() -> None:
+    received = "(Landroid/content/Context;Landroid/content/Intent;)V"
+    created = "(Landroid/os/Bundle;)V"
+    activity = callback_address(_main_activity)
+    _bind("MainActivity", "onCreate", created, activity)
+    flash = callback_address(_flash_activity)
+    _bind("DMFlash", "onCreate", created, flash)
+    torch = callback_address(_flash_receiver)
+    _bind("DMFlashReceiver", "onReceive", received, torch)
+    wallpaper = callback_address(_wallpaper_receiver)
+    _bind("WallpaperReceiver", "onReceive", received, wallpaper)
+    sink = callback_address(_sink_receiver)
+    _bind("AdminReceiver", "onReceive", received, sink)
+    message = callback_address(_ime_receiver)
+    _bind("ImeReceiver", "onReceive", received, message)
+    start = callback_address(_ime_create)
+    _bind("DaoMaiIME", "onCreate", "()V", start)
+    view = callback_address(_ime_view)
+    _bind("DaoMaiIME", "onCreateInputView", "()Landroid/view/View;", view)
+    stop = callback_address(_ime_destroy)
+    _bind("DaoMaiIME", "onDestroy", "()V", stop)

@@ -9,6 +9,7 @@ from command import number, three_places, whole, words_of
 from display import Mirror, display_size
 from find import ColorSpec, Hit, Pixels, Region, find_color, find_images
 from input import key_combo, swipe, touch
+from shell import run_shell
 from platform_jni import JNI, Blob, bytes_of, text_of
 
 _TEMPLATES = "/data/local/tmp/mau/"
@@ -36,6 +37,15 @@ def _base64_of(text: str) -> str:
     mem.free(block)
     line = JNI.call_static("android/util/Base64", "encodeToString", "([BI)Ljava/lang/String;", [array, 2])
     return text_of(JNI, line)
+
+
+def _wallpaper(label: str) -> str:
+    """Samsung refuses a wallpaper from the shell's uid, so the app sets it."""
+    quoted = "'" + label.strip().replace("'", "'\\''") + "'"
+    code, out = run_shell("am broadcast -n com.daomai.agent/.WallpaperReceiver -a com.daomai.agent.SET_WALLPAPER --es label " + quoted)
+    if code == 0 and "result=0" in out:
+        return "ok"
+    return "err am(" + str(code) + "): " + out.replace("\n", " ").strip()
 
 
 class Commands:
@@ -94,6 +104,8 @@ class Commands:
             if len(a) > 2 and a[2] == "paste":
                 key_combo(12288, 50)        # Ctrl+V
             return "ok"
+        if command == "wallpaper":
+            return _wallpaper(_text_of_base64(a[1]) if len(a) > 1 else "")
         if command == "screenshot":
             return self._screenshot(a)
         if command == "findcolor":

@@ -2,7 +2,9 @@
 # apksigner); every byte of code comes from Tigr.
 param([string]$Daomai = 'daomai', [string]$TigrAndroid = 'E:\github\tigr_android',
     [int]$VersionCode = 1, [string]$VersionName = '1.0',
-    [string]$Keystore = '', [string]$KeyPassFile = '', [string]$KeyAlias = 'daomai')
+    [string]$Keystore = '', [string]$KeyPassFile = '', [string]$KeyAlias = 'daomai',
+    # install next to the real agent for device tests; class names stay the same
+    [string]$TestPackage = '')
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -31,7 +33,8 @@ Invoke-Step 'libapp.so' { & $Daomai build --manifest-path "$stage\tigr.toml" --l
 # APK
 [IO.File]::WriteAllText("$out\assets\dmv_build.txt", "$VersionCode")
 Invoke-Step 'aapt2 compile' { & "$bt\aapt2.exe" compile --dir "$root\resources\res" -o "$out\res.zip" }
-Invoke-Step 'aapt2 link' { & "$bt\aapt2.exe" link -I $platform --manifest "$root\resources\AndroidManifest.xml" --min-sdk-version 23 --target-sdk-version 36 --version-code $VersionCode --version-name $VersionName --replace-version -o "$out\unsigned.apk" "$out\res.zip" }
+$rename = @(if ($TestPackage) { '--rename-manifest-package', $TestPackage })
+Invoke-Step 'aapt2 link' { & "$bt\aapt2.exe" link -I $platform --manifest "$root\resources\AndroidManifest.xml" --min-sdk-version 23 --target-sdk-version 36 --version-code $VersionCode --version-name $VersionName --replace-version -o "$out\unsigned.apk" "$out\res.zip" @rename }
 Push-Location $out
 try {
     Invoke-Step 'add dex' { jar uf unsigned.apk classes.dex assets/dmv_build.txt }
