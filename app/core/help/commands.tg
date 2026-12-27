@@ -1,16 +1,22 @@
 """The adb commands the app's screen lists: (title, description, command)."""
 
-_RUN = "adb shell app_process -Djava.class.path=/data/local/tmp/daomai.apk /data/local/tmp com.daomai.agent.Main"
+_RUN = "adb shell CLASSPATH=/data/local/tmp/daomai.apk app_process / com.daomai.agent.Main"
 
 
 def commands() -> list[tuple[str, str, str]]:
     return [
         ("Đẩy APK sang máy",
-         "Bắt buộc chạy trước. Factory reset xoá /data/local/tmp nên phải đẩy lại sau mỗi lần reset.",
-         "adb push daomai.apk /data/local/tmp/daomai.apk"),
-        ("Tìm ảnh trong ảnh",
-         "Gõ trong daemon: ảnh mẫu dạng base64, hoặc @tên nếu mẫu đã đẩy vào /data/local/tmp/mau/. Bốn số cuối khoanh vùng tìm (x1 y1 x2 y2). Trả về 'x y điểm', toạ độ là TÂM để chạm thẳng vào.",
-         "findimage @forgot_email.png 0.95 0 333 1080 1887"),
+         "Bắt buộc chạy trước. APK chỉ chạy trên máy arm64. Factory reset xoá /data/local/tmp nên phải đẩy lại sau mỗi lần reset.",
+         "adb push daomai_arm64.apk /data/local/tmp/daomai.apk"),
+        ("Đẩy ảnh mẫu",
+         "Ảnh PNG dùng cho tìm ảnh, gọi lại bằng @tên.",
+         "adb push forgot_email.png /data/local/tmp/mau/forgot_email.png"),
+        ("Tìm ảnh trên màn hình",
+         "Tham số: @tên (hoặc ảnh dạng base64) ngưỡng x1 y1 x2 y2. Bỏ bốn số cuối để tìm cả màn hình, thêm chữ all ở cuối để lấy mọi vị trí. Trả về 'x y điểm', toạ độ là TÂM để chạm thẳng vào.",
+         _RUN + " -auto 'findimage @forgot_email.png 0.95 0 333 1080 1887'"),
+        ("Tìm màu",
+         "Tham số: RRGGBB[,RRGGBB,dx,dy...] sai_số x1 y1 x2 y2. Màu đầu là điểm neo, các màu sau kèm độ lệch so với điểm neo.",
+         _RUN + " -auto 'findcolor FF0000 8'"),
         ("Đọc màn hình",
          "Trả về toàn bộ cây giao diện dạng JSON: text, class, id, mô tả, toạ độ.",
          _RUN + " -layout text,class,package,resource-id,content-desc,bounds,click"),
@@ -18,10 +24,10 @@ def commands() -> list[tuple[str, str, str]]:
          "MotionEvent thật qua input manager, không phải 'input tap'. Tham số: x y [giữ_ms] [số_lần] [nghỉ_ms] [lệch_px].",
          _RUN + " -touch 540 1200 40 1"),
         ("Vuốt",
-         "Tham số: x1 y1 x2 y2 [thời_lượng_ms] [số_bước] [lệch_px].",
+         "Tham số: x1 y1 x2 y2 [thời_lượng_ms] [số_bước] [lệch_px true]. Độ lệch chỉ áp dụng khi có chữ true.",
          _RUN + " -swipe 540 1600 540 800 400 10"),
         ("Chụp màn hình",
-         "In ra PNG mã hoá base64. Bỏ chữ base64 để nhận PNG nhị phân thô.",
+         "In ra PNG mã hoá base64. Bỏ chữ base64 (và dùng adb exec-out thay cho adb shell) để nhận PNG nhị phân.",
          _RUN + " -screenshot base64"),
         ("Đọc clipboard",
          "Đọc qua binder clipboard nên chạy được từ shell.",
@@ -39,8 +45,8 @@ def commands() -> list[tuple[str, str, str]]:
          "Cần cho việc gõ chữ. Gõ đi qua broadcast nên cả chuỗi vào cùng lúc.",
          "adb shell ime enable com.daomai.agent/.DaoMaiIME && adb shell ime set com.daomai.agent/.DaoMaiIME"),
         ("Gõ chữ",
-         "Chuỗi mã hoá base64 để chữ có dấu không bị hỏng.",
-         "adb shell am broadcast -a ADB_INPUT_B64 --es msg $(echo -n 'xin chao' | base64)"),
+         "Cần bật bàn phím DaoMai. Chuỗi mã hoá base64 để chữ có dấu không bị hỏng; ví dụ dưới đây là 'xin chao'.",
+         "adb shell am broadcast -a ADB_INPUT_B64 --es msg eGluIGNoYW8="),
         ("Tắt daemon",
          "Giải phóng khe UiAutomation: Android chỉ cho một kết nối tại một thời điểm.",
          "adb shell pkill -f com.daomai.agent.Main"),

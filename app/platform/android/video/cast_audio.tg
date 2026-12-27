@@ -101,7 +101,8 @@ class Audio:
                 JNI.call_void(self.codec, _CODEC, "start", "()V", [])
             identifier: list[int] = []
             big_endian(identifier, _OPUS_ID if self.opus else _RAW_ID, 4)
-            self.out.add(identifier)
+            if self.options.send_stream_meta:
+                self.out.add(identifier)
             self.active = True
             info("audio capture started")
         finally:

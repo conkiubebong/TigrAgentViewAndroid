@@ -41,6 +41,10 @@ def recv(fd: i32, buf: int, size: usize, flags: i32) -> isize:
 def send(fd: i32, buf: int, size: usize, flags: i32) -> isize:
     pass
 
+@extern("C", dll="libc.so", name="write")
+def _write(fd: i32, buf: int, size: usize) -> isize:
+    pass
+
 @extern("C", dll="libc.so", name="close")
 def _close(fd: i32) -> i32:
     pass
@@ -99,6 +103,9 @@ def write_all(fd: int, data: int, size: int) -> bool:
     done = 0
     while done < size:
         sent = int(send(i32(fd), data + done, usize(size - done), i32(_MSG_NOSIGNAL)))
+        if sent < 0:
+            # not a socket: the one-shot verbs write their reply to stdout
+            sent = int(_write(i32(fd), data + done, usize(size - done)))
         if sent <= 0:
             return False
         done += sent

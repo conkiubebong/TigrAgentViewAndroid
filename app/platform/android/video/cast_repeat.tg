@@ -1,0 +1,332 @@
+"""Frames redrawn through GL, so a still screen stops costing bandwidth.
+
+The encoder's `repeat-previous-frame-after` repeats a frame up to ten times,
+so a screen that changes once a second streams without a pause. Here the
+mirror draws into a SurfaceTexture, and each new frame is put on the encoder's
+surface once plus `REPEATS` times to sharpen it."""
+
+import mem
+from android.cmem import c_text
+from app.platform.android.base.platform_jni import JNI
+
+REPEATS = 3
+_REPEAT_US = 100000
+_POLL_US = 8000
+
+_TEXTURE = 36197                # GL_TEXTURE_EXTERNAL_OES
+_FLOAT = 5126
+_VERTEX = """attribute vec2 p;
+attribute vec2 t;
+uniform mat4 m;
+varying vec2 v;
+void main() { gl_Position = vec4(p, 0.0, 1.0); v = (m * vec4(t, 0.0, 1.0)).xy; }
+"""
+_FRAGMENT = """#extension GL_OES_EGL_image_external : require
+precision mediump float;
+uniform samplerExternalOES s;
+varying vec2 v;
+void main() { gl_FragColor = texture2D(s, v); }
+"""
+
+
+@extern("C", dll="libdl.so")
+def dlopen(name: int, mode: i32) -> int:
+    pass
+
+@extern("C", dll="libdl.so")
+def dlsym(handle: int, name: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _c0(f: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _c1(f: int, a: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _c2(f: int, a: int, b: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _c3(f: int, a: int, b: int, c: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _c4(f: int, a: int, b: int, c: int, d: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _c5(f: int, a: int, b: int, c: int, d: int, e: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _c6(f: int, a: int, b: int, c: int, d: int, e: int, g: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def _float_region(f: int, env: int, array: int, start: int, count: int, out: int) -> int:
+    pass
+
+
+class _Symbols:
+    handles: list[int]
+    found: dict[str, int]
+
+    def __init__(self):
+        self.handles = []
+        self.found = {}
+
+
+_SYMBOLS = _Symbols()
+
+
+def _f(name: str) -> int:
+    if name in _SYMBOLS.found:
+        return _SYMBOLS.found[name]
+    if len(_SYMBOLS.handles) == 0:
+        for file in ["libEGL.so", "libGLESv2.so", "libandroid.so"]:
+            path = c_text(file)
+            handle = dlopen(path, i32(2))
+            mem.free(path)
+            if handle != 0:
+                _SYMBOLS.handles.append(handle)
+    text = c_text(name)
+    address = 0
+    for handle in _SYMBOLS.handles:
+        address = dlsym(handle, text)
+        if address != 0:
+            break
+    mem.free(text)
+    if address == 0:
+        raise RuntimeError("no " + name)
+    _SYMBOLS.found[name] = address
+    return address
+
+
+def _ints(values: list[int]) -> int:
+    block = mem.alloc(len(values) * 4)
+    for i in range(len(values)):
+        value = values[i]
+        mem.write_u32(block + i * 4, value)
+    return block
+
+
+def _shader(kind: int, source: str) -> int:
+    shader = _c1(_f("glCreateShader"), kind) & 0xFFFFFFFF
+    text = c_text(source)
+    pointer = mem.alloc(8)
+    mem.write_u64(pointer, text)
+    _c4(_f("glShaderSource"), shader, 1, pointer, 0)
+    _c1(_f("glCompileShader"), shader)
+    status = _ints([0])
+    _c3(_f("glGetShaderiv"), shader, 35713, status)          # GL_COMPILE_STATUS
+    done = mem.read_u32(status)
+    mem.free(status)
+    mem.free(pointer)
+    mem.free(text)
+    if done == 0:
+        raise RuntimeError("shader did not compile")
+    return shader
+
+
+class Redraw:
+    display: int            # EGLDisplay
+    config: int             # EGLConfig
+    context: int
+    attached: bool          # to the encoder of the running session
+    target: int             # EGLSurface on the encoder's input
+    window: int             # ANativeWindow of it
+    program: int
+    texture: int
+    frames: int             # global SurfaceTexture
+    mirror: int             # global Surface the screen is drawn into
+    values: int             # global float[16]
+    matrix: int             # C memory: 16 floats
+    quad: int               # C memory: x y u v of four corners
+    matrix_slot: int
+    stamp: int              # of the frame last taken from the mirror
+    sent_ns: int            # pts last given to the encoder
+    drawn_us: int
+    gap_us: int             # no closer than the frame rate asked for
+    repeat_us: int
+    fresh: bool             # a new frame waits to be drawn
+    repeats: int
+
+    def __init__(self):
+        self.display = 0
+        self.config = 0
+        self.context = 0
+        self.attached = False
+        self.target = 0
+        self.window = 0
+        self.program = 0
+        self.texture = 0
+        self.frames = 0
+        self.mirror = 0
+        self.values = 0
+        self.matrix = 0
+        self.quad = 0
+        self.matrix_slot = 0
+        self.stamp = 0
+        self.sent_ns = 0
+        self.drawn_us = 0
+        self.gap_us = 0
+        self.repeat_us = _REPEAT_US
+        self.fresh = False
+        self.repeats = 0
+
+    def active(self) -> bool:
+        return self.attached
+
+    def open(self, encoder_surface: int, width: int, height: int, fps: int) -> int:
+        """The surface to mirror the screen into. Raises when GL cannot be used;
+        `detach` is safe afterwards. The context and the mirror's surface live as
+        long as the process: a new one per session keeps GPU fences until the
+        Java collector happens to run."""
+        self.fresh = False
+        self.repeats = 0
+        self.drawn_us = 0
+        self.gap_us = 1000000 // fps - 2000 if fps > 0 else 0
+        self.repeat_us = max(_REPEAT_US, 1050000 // fps) if fps > 0 else _REPEAT_US
+        if self.context == 0:
+            self._context()
+        self.window = _c2(_f("ANativeWindow_fromSurface"), JNI.env, encoder_surface)
+        if self.window == 0:
+            raise RuntimeError("no native window")
+        self.target = _c4(_f("eglCreateWindowSurface"), self.display, self.config, self.window, 0)
+        if self.target == 0:
+            raise RuntimeError("eglCreateWindowSurface")
+        if (_c4(_f("eglMakeCurrent"), self.display, self.target, self.target, self.context) & 1) == 0:
+            raise RuntimeError("eglMakeCurrent")
+        _c2(_f("eglSwapInterval"), self.display, 0)
+        if self.mirror == 0:
+            self._build()
+        _c4(_f("glViewport"), 0, 0, width, height)
+        JNI.call_void(self.frames, "android/graphics/SurfaceTexture", "setDefaultBufferSize", "(II)V", [width, height])
+        self.attached = True
+        return self.mirror
+
+    def _context(self) -> None:
+        self.display = _c1(_f("eglGetDisplay"), 0)
+        if (_c3(_f("eglInitialize"), self.display, 0, 0) & 1) == 0:
+            raise RuntimeError("eglInitialize")
+        # RGB888, ES2, EGL_RECORDABLE_ANDROID
+        wanted = _ints([12324, 8, 12323, 8, 12322, 8, 12352, 4, 12610, 1, 12344])
+        config = mem.alloc(8)
+        count = _ints([0])
+        chosen = _c5(_f("eglChooseConfig"), self.display, wanted, config, 1, count)
+        got = mem.read_u32(count)
+        self.config = mem.read_u64(config)
+        mem.free(wanted)
+        mem.free(config)
+        mem.free(count)
+        if (chosen & 1) == 0 or got == 0:
+            raise RuntimeError("no recordable EGL config")
+        version = _ints([12440, 2, 12344])
+        self.context = _c4(_f("eglCreateContext"), self.display, self.config, 0, version)
+        mem.free(version)
+        if self.context == 0:
+            raise RuntimeError("eglCreateContext")
+    def _build(self) -> None:
+        names = _ints([0])
+        _c2(_f("glGenTextures"), 1, names)
+        self.texture = mem.read_u32(names)
+        mem.free(names)
+        _c2(_f("glBindTexture"), _TEXTURE, self.texture)
+        for pair in [(10241, 9729), (10240, 9729), (10242, 33071), (10243, 33071)]:
+            name, value = pair
+            _c3(_f("glTexParameteri"), _TEXTURE, name, value)
+        vertex = _shader(35633, _VERTEX)
+        fragment = _shader(35632, _FRAGMENT)
+        self.program = _c0(_f("glCreateProgram")) & 0xFFFFFFFF
+        _c2(_f("glAttachShader"), self.program, vertex)
+        _c2(_f("glAttachShader"), self.program, fragment)
+        _c1(_f("glLinkProgram"), self.program)
+        status = _ints([0])
+        _c3(_f("glGetProgramiv"), self.program, 35714, status)    # GL_LINK_STATUS
+        linked = mem.read_u32(status)
+        mem.free(status)
+        if linked == 0:
+            raise RuntimeError("shader did not link")
+        _c1(_f("glUseProgram"), self.program)
+        zero = 0
+        one = 1065353216                                          # 1.0f
+        minus = 3212836864                                        # -1.0f
+        self.quad = _ints([minus, minus, zero, zero, one, minus, one, zero,
+                           minus, one, zero, one, one, one, one, one])
+        self.matrix = mem.alloc(64)
+        for item in [("p", 0), ("t", 8)]:
+            attribute, offset = item
+            text = c_text(attribute)
+            slot = _c2(_f("glGetAttribLocation"), self.program, text) & 0xFFFFFFFF
+            mem.free(text)
+            _c6(_f("glVertexAttribPointer"), slot, 2, _FLOAT, 0, 16, self.quad + offset)
+            _c1(_f("glEnableVertexAttribArray"), slot)
+        text = c_text("m")
+        self.matrix_slot = _c2(_f("glGetUniformLocation"), self.program, text) & 0xFFFFFFFF
+        mem.free(text)
+        frames = JNI.new("android/graphics/SurfaceTexture", "(I)V", [self.texture])
+        self.frames = JNI.global_ref(frames)
+        mirror = JNI.new("android/view/Surface", "(Landroid/graphics/SurfaceTexture;)V", [self.frames])
+        self.mirror = JNI.global_ref(mirror)
+        values = _c2(JNI.fn(181), JNI.env, 16)                    # NewFloatArray
+        self.values = JNI.global_ref(values)
+
+    def wait_us(self, wanted: int) -> int:
+        return min(wanted, _POLL_US)
+
+    def again(self) -> None:
+        """A still screen sends nothing, so a keyframe request needs a redraw."""
+        if self.stamp != 0:
+            self.repeats = max(self.repeats, 1)
+            self.drawn_us = 0
+
+    def step(self) -> None:
+        """Takes what the mirror drew and puts it, or a repeat, on the encoder."""
+        for i in range(3):
+            JNI.call_void(self.frames, "android/graphics/SurfaceTexture", "updateTexImage", "()V", [])
+            stamp = JNI.call_long(self.frames, "android/graphics/SurfaceTexture", "getTimestamp", "()J", [])
+            if stamp == self.stamp:
+                break
+            self.stamp = stamp
+            self.fresh = True
+        if not self.fresh and self.repeats == 0:
+            return
+        now_ns = JNI.call_static_long("java/lang/System", "nanoTime", "()J", [])   # CLOCK_MONOTONIC, as the pts
+        now = now_ns // 1000
+        since = now - self.drawn_us
+        if self.fresh:
+            if since < self.gap_us:
+                return
+            self.fresh = False
+            self.repeats = REPEATS
+        else:
+            if since < self.repeat_us and self.drawn_us != 0:
+                return
+            self.repeats -= 1
+        self.drawn_us = now
+        self._draw(now_ns)
+
+    def _draw(self, now_ns: int) -> None:
+        JNI.call_void(self.frames, "android/graphics/SurfaceTexture", "getTransformMatrix", "([F)V", [self.values])
+        _float_region(JNI.fn(205), JNI.env, self.values, 0, 16, self.matrix)
+        _c4(_f("glUniformMatrix4fv"), self.matrix_slot, 1, 0, self.matrix)
+        _c3(_f("glDrawArrays"), 5, 0, 4)                          # triangle strip
+        self.sent_ns = max(self.sent_ns + 1000, now_ns)
+        _c3(_f("eglPresentationTimeANDROID"), self.display, self.target, self.sent_ns)
+        if (_c2(_f("eglSwapBuffers"), self.display, self.target) & 1) == 0:
+            raise RuntimeError("eglSwapBuffers")
+
+    def detach(self) -> None:
+        """Lets go of the encoder's surface; the session is over."""
+        self.attached = False
+        if self.context != 0:
+            _c4(_f("eglMakeCurrent"), self.display, 0, 0, 0)
+        if self.target != 0:
+            _c2(_f("eglDestroySurface"), self.display, self.target)
+            self.target = 0
+        if self.window != 0:
+            _c1(_f("ANativeWindow_release"), self.window)
+            self.window = 0

@@ -5,6 +5,7 @@ import time
 from android.jni import Jni, jfloat
 from app.platform.android.video.cast_log import debug, info, warn
 from app.platform.android.video.cast_net import Outbox, big_endian
+from app.platform.android.video.cast_repeat import Redraw
 from app.platform.android.device.display import DisplaySize, VirtualScreen, display_size, sdk
 from app.platform.android.base.platform_jni import JNI, java_string, text_of
 from app.core.video.scr_options import Options
@@ -18,6 +19,7 @@ _H264_ID = 1748121140          # "h264"
 _FLAG_KEY = 1
 _FLAG_CONFIG = 2
 _FLAG_END = 4
+_REDRAW_MIN_SIDE = 700       # thumbnails keep the encoder's repeats: they cost less
 
 RESET_DISPLAY = 2
 RESET_CLIENT = 4
@@ -93,6 +95,9 @@ class Video:
     exynos: bool
     intra_refresh: bool
     last_output: float
+    redraw: Redraw
+    no_redraw: bool          # GL failed once
+    self_repeat: bool        # this session draws its own repeats
 
     def __init__(self, options: Options, out: Outbox):
         self.options = options
@@ -120,6 +125,9 @@ class Video:
         self.exynos = False
         self.intra_refresh = False
         self.last_output = 0.0
+        self.redraw = Redraw()
+        self.no_redraw = False
+        self.self_repeat = False
 
     # ── encoder ─────────────────────────────────────────────────────────────
 
@@ -141,7 +149,8 @@ class Video:
         self.intra_refresh = self.options.daomai_large and "c2.qti" in name
         self.exynos = "exynos" in name
         self._read_capabilities()
-        self.out.add([104, 50, 54, 52])               # "h264", once
+        if self.options.send_stream_meta:
+            self.out.add([104, 50, 54, 52])           # "h264", once
 
     def _read_capabilities(self) -> None:
         details = JNI.call(self.codec, _CODEC, "getCodecInfo", "()Landroid/media/MediaCodecInfo;", [])
@@ -216,8 +225,9 @@ class Video:
         if release >= 24:
             self._set(media, "color-range", 2)
         self._set(media, "i-frame-interval", 10)
-        JNI.call_void(media, _FORMAT, "setLong", "(Ljava/lang/String;J)V",
-                      [java_string(JNI, "repeat-previous-frame-after"), 100000])
+        if not self.self_repeat:
+            JNI.call_void(media, _FORMAT, "setLong", "(Ljava/lang/String;J)V",
+                          [java_string(JNI, "repeat-previous-frame-after"), 100000])
         if release >= 23:
             self._set(media, "priority", 0)
         if release >= 26:
@@ -227,6 +237,8 @@ class Video:
                           [java_string(JNI, "max-fps-to-encoder"), jfloat(float(self.fps))])
         for option in self.options.video_codec_options:
             key = option.key
+            if self.self_repeat and key == "repeat-previous-frame-after":
+                continue
             if self.tier >= 1 and (key == "profile" or key == "level"):
                 continue
             if self.tier >= 2 and key in ["color-standard", "color-transfer", "color-range", "repeat-previous-frame-after"]:
@@ -259,12 +271,24 @@ class Video:
         width, height = self._pick_size(self.display, self.max_size)
         self.width = width
         self.height = height
+        self.self_repeat = (not self.no_redraw and self.options.video_heartbeat
+                            and max(width, height) >= _REDRAW_MIN_SIDE)
         media = self._format(width, height)
         JNI.call_void(self.codec, _CODEC, "configure",
                       "(Landroid/media/MediaFormat;Landroid/view/Surface;Landroid/media/MediaCrypto;I)V", [media, 0, 0, 1])
         surface = JNI.call(self.codec, _CODEC, "createInputSurface", "()Landroid/view/Surface;", [])
         self.surface = JNI.global_ref(surface)
-        self.screen.open("scrcpy", self.display, width, height, self.surface)
+        target = self.surface
+        if self.self_repeat:
+            try:
+                target = self.redraw.open(self.surface, width, height, self.fps)
+            except RuntimeError as reason:
+                warn("no GL repeats: " + str(reason))
+                self.no_redraw = True
+                self.stop()
+                self.start()
+                return
+        self.screen.open("scrcpy", self.display, width, height, target)
         JNI.call_void(self.codec, _CODEC, "start", "()V", [])
         self.running = True
         self.last_output = time.time()
@@ -280,6 +304,9 @@ class Video:
         """Ends the session; safe after a failed start."""
         self.held = -1
         self.running = False
+        if self.redraw.active():
+            self.screen.close()
+        self.redraw.detach()
         for name in ["stop", "reset"]:
             try:
                 JNI.call_void(self.codec, _CODEC, name, "()V", [])
@@ -332,6 +359,15 @@ class Video:
         if self.held >= 0:
             JNI.call_void(self.codec, _CODEC, "releaseOutputBuffer", "(IZ)V", [self.held, 0])
             self.held = -1
+        if self.redraw.active():
+            try:
+                self.redraw.step()
+            except RuntimeError as reason:
+                warn("GL repeats stopped: " + str(reason))
+                self.no_redraw = True
+                self.reset_flags |= RESET_CLIENT
+                return
+            wait_us = self.redraw.wait_us(wait_us)
         index = JNI.call_int(self.codec, _CODEC, "dequeueOutputBuffer", "(L" + _INFO + ";J)I", [self.buffer_info, wait_us])
         if index < 0:
             if index == -1 and self.options.video_heartbeat and self.options.send_frame_meta:
@@ -381,6 +417,11 @@ class Video:
             return True
         except RuntimeError:
             return False
+
+    def request_sync(self) -> None:
+        self.set_parameter("request-sync", 0)
+        if self.redraw.active():
+            self.redraw.again()
 
     def set_bitrate(self, bits: int) -> None:
         if bits <= 0:

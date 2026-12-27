@@ -70,7 +70,7 @@ Without `-Keystore` the APK gets a debug key in `work\`. For a release:
 ```powershell
 keytool -genkeypair -keystore my.jks -alias daomai -keyalg RSA -keysize 4096 -validity 10950
 # put the password, and nothing else, in my.pass; keep both files out of Git
-.\tools\build.ps1 -VersionCode 77 -VersionName 1.0.1 -Keystore my.jks -KeyPassFile my.pass -KeyAlias daomai
+.\tools\build.ps1 -VersionCode 78 -VersionName 1.0.3 -Keystore my.jks -KeyPassFile my.pass -KeyAlias daomai
 ```
 
 Android only updates an installed app signed with the same key. The APK on the
@@ -132,6 +132,12 @@ or `name~regex` filter takes the older, slower path. For comparison,
 Idle memory of the daemon was 69 MB PSS (Java/Rust) and 77 MB (Tigr), measured
 before the leak fixes. The APK is 2.8 MB (the old one 1.6 MB; `libapp.so` is
 stored uncompressed).
+
+A large view (long side 700 or more, with `video_heartbeat=true`) repeats each
+new frame three times and then stops. On home screens that change about once a
+second (H.264 at 1.5 Mbit/s, 30 fps, 1280), 1.0.3 sent 433 kbit/s on a Galaxy Z
+Flip5 where 1.0.2 sent 1233, and 64 against 143 on a Galaxy S8. Smaller views use
+the encoder's own repeats, which cost less there.
 
 ## Limits
 

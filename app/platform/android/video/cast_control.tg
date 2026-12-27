@@ -258,7 +258,7 @@ class Controller:
         elif kind == GET_CLIPBOARD:
             self._get_clipboard(m.key)
         elif kind == SYNC_FRAME:
-            self.video.set_parameter("request-sync", 0)
+            self.video.request_sync()
         elif kind == BITRATE:
             self.video.set_bitrate(m.bitrate)
         elif kind == VIDEO_SETTINGS:

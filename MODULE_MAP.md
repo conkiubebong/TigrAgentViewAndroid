@@ -55,6 +55,7 @@ Android calls; everything under `app/platform` does.
 | `app/platform/android/video/cast_log.tg` | `[server] LEVEL: message` on stdout or stderr, as the host expects. |
 | `app/platform/android/video/cast_net.tg` | Sockets of the video server: non-blocking, so one loop serves all three. |
 | `app/platform/android/video/cast_power.tg` | Whether the screen is on, and switching the panel off while streaming. |
+| `app/platform/android/video/cast_repeat.tg` | Large video redrawn through GL: each new frame once plus three repeats 100 ms apart, then nothing, so a nearly still screen costs little. |
 | `app/platform/android/video/cast_video.tg` | The screen as an H.264 stream: encoder, mirrored display and framing. |
 | `app/platform/linux/crypto.tg` | The system's libcrypto (BoringSSL on Android, OpenSSL on Linux): AES-GCM, the QUIC header-protection block, SHA-256 and HKDF. It uses the CPU's crypto instructions, which video at several Mbit/s needs. |
 | `app/platform/linux/fd.tg` | Descriptors: errno, closing and blocking modes. |
