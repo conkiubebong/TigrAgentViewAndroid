@@ -1,6 +1,6 @@
-﻿# The app's screen on a test phone: cards, Copy, and installing an .xapk picked in the
+# The app's screen on a test phone: cards, Copy, and installing an .xapk picked in the
 # system file chooser. Builds two test packages, so an installed agent is not touched.
-param([Parameter(Mandatory)][string]$Serial, [string]$TigrAndroid = (Join-Path $PSScriptRoot '..\..\vendor\tigr_android'))
+param([Parameter(Mandatory)][string]$Serial, [string]$TigrAndroid = (Join-Path $PSScriptRoot '..\..\modules\tigr_android'))
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $work = Join-Path $root 'work'
 $adb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'

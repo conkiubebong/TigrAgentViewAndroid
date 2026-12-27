@@ -1,4 +1,4 @@
-﻿# Builds work/daomai.apk. Android SDK tools only package it (aapt2, zipalign,
+# Builds work/daomai.apk. Android SDK tools only package it (aapt2, zipalign,
 # apksigner); every byte of code comes from Tigr.
 param([string]$Daomai = 'daomai', [string]$TigrAndroid = '',
     [int]$VersionCode = 1, [string]$VersionName = '1.0',
@@ -8,7 +8,7 @@ param([string]$Daomai = 'daomai', [string]$TigrAndroid = '',
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-if ($TigrAndroid -eq '') { $TigrAndroid = Join-Path $root 'vendor\tigr_android' }
+if ($TigrAndroid -eq '') { $TigrAndroid = Join-Path $root 'modules\tigr_android' }
 $work = Join-Path $root 'work'
 $out = Join-Path $work 'apk'
 $stage = Join-Path $work 'stage'
@@ -20,6 +20,7 @@ function Invoke-Step([string]$What, [scriptblock]$Run) { & $Run; if ($LASTEXITCO
 
 foreach ($dir in $out, $stage) { if (Test-Path $dir) { Remove-Item $dir -Recurse -Force } }
 New-Item -ItemType Directory -Force $stage, "$out\lib\arm64-v8a", "$out\assets" | Out-Null
+& "$PSScriptRoot\fetch_modules.ps1"
 
 # classes.dex
 Invoke-Step 'dexgen build' { & $Daomai build "$root\tools\dexgen\gen.tg" --path "$root\tools\dexgen" -o "$work\gen.exe" | Out-Null }

@@ -17,7 +17,7 @@ on Android 16).
   APKM and APKS files.
 - Video, audio and control server (`com.genymobile.scrcpy.Server`), speaking
   the scrcpy protocol.
-- Gateway agent (`lib/arm64-v8a/libdaomai_agent.so`, `agent/main.tg`): QUIC to
+- Gateway agent (`lib/arm64-v8a/libdaomai_agent.so`, `app/server/agent/`): QUIC to
   the gateway with video (main and large view), sound, input, clipboard, screen
   size, RPC (`shell`, `auto`, `ls`, `rm`, `mkdir`), `exec`, upload, download and
   the router proxy subcommands; TLS/TCP (control and RPC only) while UDP is

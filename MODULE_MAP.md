@@ -6,7 +6,6 @@ Android calls; everything under `app/platform` does.
 | File | What it does |
 | --- | --- |
 | `main.tg` | Entry of libapp.so: binds the native methods of the generated classes. |
-| `agent/main.tg` | The gateway agent, packaged as lib/<abi>/libdaomai_agent.so. |
 | `app/core/agent/base64.tg` | Standard base64 with padding, for command output in RPC replies. |
 | `app/core/agent/file_policy.tg` | Which paths the gateway may touch: shared storage and /data/local/tmp, without `..`, and never the agent's own pin and key. |
 | `app/core/auto/command.tg` | Parsing request lines and writing replies. |
@@ -85,6 +84,7 @@ Android calls; everything under `app/platform` does.
 | `app/server/agent/device.tg` | What the agent says about its phone, and the APK it runs from. |
 | `app/server/agent/file_rpc.tg` | The `ls`, `rm` and `mkdir` methods. No symbolic link below an allowed root: one could lead outside it. |
 | `app/server/agent/file_streams.tg` | Streams the gateway opens: a command whose output is streamed, a file upload and a file download. Each starts with a FileOp envelope. |
+| `app/server/agent/main.tg` | Entry of the gateway agent, packaged as lib/<abi>/libdaomai_agent.so. |
 | `app/server/agent/quic_session.tg` | The full session over QUIC: control messages on stream 0, video on one stream per access unit, sound in datagrams. |
 | `app/server/agent/rpc.tg` | Dispatching the gateway's RPC requests and collecting their results. |
 | `app/server/agent/scrcpy.tg` | One run of the video server from the APK: it connects back to an abstract socket the agent listens on, once per stream asked for. |
@@ -99,6 +99,6 @@ Android calls; everything under `app/platform` does.
 | `tools/dexgen/dex_pool.tg` | The sorted string, type, prototype, field and method tables. |
 | `tools/dexgen/gen.tg` | Writes classes.dex: the Java classes the APK needs, all native. |
 
-External modules: `tigr_android` (imported as `android.*`), copied into the build stage by
-`tools/build.ps1`; the TLS stack of the agent, pinned in `tools/modules.lock` and fetched into
-`modules/` by `tools/fetch_modules.ps1`, which also applies `tools/patches`.
+External modules are pinned in `tools/modules.lock` and fetched into `modules/` by
+`tools/fetch_modules.ps1`, which also applies `tools/patches`: `tigr_android` (imported
+as `android.*`) and the TLS stack of the agent.
