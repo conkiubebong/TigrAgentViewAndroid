@@ -1,0 +1,44 @@
+"""Packet protection (RFC 9001): keys from a TLS secret, and the key update."""
+
+from app.platform.linux.crypto import Gcm, HeaderMask, hex_bytes, hkdf_label, hmac
+
+_INITIAL_SALT = "38762cf7f55934b34d179ae6a4c80cadccbb7f0a"
+
+
+class Keys:
+    """One direction of one level."""
+    secret: list[int]
+    hash_bits: int
+    key_size: int
+    aead: Gcm
+    header: HeaderMask
+
+    def __init__(self, secret: list[int], hash_bits: int, key_size: int, opening: bool):
+        self.secret = secret
+        self.hash_bits = hash_bits
+        self.key_size = key_size
+        self.aead = Gcm(hkdf_label(hash_bits, secret, "quic key", key_size), hkdf_label(hash_bits, secret, "quic iv", 12), opening)
+        self.header = HeaderMask(hkdf_label(hash_bits, secret, "quic hp", key_size))
+
+    def updated(self) -> Keys:
+        """The next generation; the header protection key stays."""
+        secret = hkdf_label(self.hash_bits, self.secret, "quic ku", self.hash_bits // 8)
+        out = Keys(secret, self.hash_bits, self.key_size, self.aead.opening)
+        out.header.free()
+        out.header = self.header
+        return out
+
+
+class Level:
+    """Both directions; `tx` seals and `rx` opens."""
+    tx: Keys
+    rx: Keys
+
+    def __init__(self, tx_secret: list[int], rx_secret: list[int], hash_bits: int, key_size: int):
+        self.tx = Keys(tx_secret, hash_bits, key_size, False)
+        self.rx = Keys(rx_secret, hash_bits, key_size, True)
+
+
+def initial_level(destination_id: list[int]) -> Level:
+    secret = hmac(256, hex_bytes(_INITIAL_SALT), destination_id)
+    return Level(hkdf_label(256, secret, "client in", 32), hkdf_label(256, secret, "server in", 32), 256, 16)

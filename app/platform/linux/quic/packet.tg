@@ -1,0 +1,146 @@
+"""Packet headers and protection. Packet numbers are always four bytes long on
+the way out."""
+
+import mem
+from app.platform.linux.memory import Buf, copy
+from app.platform.linux.quic.keys import Keys
+from app.platform.linux.quic.wire import Cursor, write_varint
+
+INITIAL = 0
+HANDSHAKE = 2
+APPLICATION = 3               # the short header
+
+_VERSION = 1
+TAG = 16
+
+
+def header_size(kind: int, destination: int, source: int) -> int:
+    if kind == APPLICATION:
+        return 1 + destination + 4
+    size = 1 + 4 + 1 + destination + 1 + source + 2 + 4
+    return size + 1 if kind == INITIAL else size
+
+
+def seal_packet(out: Buf, kind: int, keys: Keys, phase: int, destination: list[int], source: list[int], number: int, payload: Buf) -> int:
+    """Appends the protected packet to `out` and returns its size."""
+    start = out.size()
+    if kind == APPLICATION:
+        out.byte(64 | (phase << 2) | 3)
+        out.values(destination)
+    else:
+        out.byte(192 | (kind << 4) | 3)
+        out.number(_VERSION, 4)
+        out.byte(len(destination))
+        out.values(destination)
+        out.byte(len(source))
+        out.values(source)
+        if kind == INITIAL:
+            out.byte(0)                       # no token
+        length = 4 + payload.size() + TAG
+        out.number(16384 | length, 2)
+    number_at = out.size() - start
+    out.number(number, 4)
+    header = out.size() - start
+    plain = payload.size()
+    out.reserve(plain + TAG)
+    base = out.at() + start
+    copy(base + header, payload.at(), plain)
+    keys.aead.seal(number, base, header, base + header, plain, base + header)
+    out.end += plain + TAG
+    mask = keys.header.mask(base + number_at + 4)
+    first = mem.read_u8(base)
+    first ^= mem.read_u8(mask) & (15 if kind != APPLICATION else 31)
+    mem.write_u8(base, first)
+    for i in range(4):
+        byte = mem.read_u8(base + number_at + i) ^ mem.read_u8(mask + 1 + i)
+        mem.write_u8(base + number_at + i, byte)
+    return out.size() - start
+
+
+class Received:
+    """The unprotected header of one packet in a datagram."""
+    kind: int                 # -1: not for us, skip
+    address: int              # first byte of the packet
+    size: int                 # of the whole packet
+    number_at: int
+    source: list[int]
+
+    def __init__(self):
+        self.kind = -1
+        self.address = 0
+        self.size = 0
+        self.number_at = 0
+        self.source = []
+
+
+def split_packet(cursor: Cursor, own_id_size: int) -> Received:
+    """The next packet of a datagram; raises ValueError on garbage."""
+    out = Received()
+    out.address = cursor.at
+    first = cursor.byte()
+    if (first & 128) == 0:
+        cursor.span(own_id_size)
+        out.kind = APPLICATION
+        out.number_at = cursor.at - out.address
+        cursor.span(cursor.left())
+    else:
+        version = cursor.number(4)
+        cursor.span(cursor.byte())
+        out.source = cursor.values(cursor.byte())
+        kind = (first >> 4) & 3
+        if version != _VERSION or kind == 3:
+            cursor.span(cursor.left())        # version negotiation and retry: not used
+        else:
+            if kind == INITIAL:
+                cursor.span(cursor.varint())
+            length = cursor.varint()
+            out.number_at = cursor.at - out.address
+            cursor.span(length)
+            out.kind = kind
+    out.size = cursor.at - out.address
+    return out
+
+
+def _decode_number(expected: int, truncated: int, bytes: int) -> int:
+    window = 1 << (bytes * 8)
+    candidate = (expected & ~(window - 1)) | truncated
+    if candidate <= expected - window // 2 and candidate < (1 << 62) - window:
+        return candidate + window
+    if candidate > expected + window // 2 and candidate >= window:
+        return candidate - window
+    return candidate
+
+
+class Unmasked:
+    number: int
+    number_size: int
+    phase: int
+
+    def __init__(self, number: int, number_size: int, phase: int):
+        self.number = number
+        self.number_size = number_size
+        self.phase = phase
+
+
+def unmask(packet: Received, keys: Keys, expected: int) -> Unmasked:
+    """Removes header protection in place."""
+    if packet.number_at + 4 + TAG > packet.size:
+        raise ValueError("packet too short to sample")
+    base = packet.address
+    mask = keys.header.mask(base + packet.number_at + 4)
+    first = mem.read_u8(base)
+    first ^= mem.read_u8(mask) & (31 if packet.kind == APPLICATION else 15)
+    mem.write_u8(base, first)
+    size = (first & 3) + 1
+    truncated = 0
+    for i in range(size):
+        byte = mem.read_u8(base + packet.number_at + i) ^ mem.read_u8(mask + 1 + i)
+        mem.write_u8(base + packet.number_at + i, byte)
+        truncated = (truncated << 8) | byte
+    return Unmasked(_decode_number(expected, truncated, size), size, (first >> 2) & 1)
+
+
+def open_payload(packet: Received, header: Unmasked, keys: Keys, out: int) -> int:
+    """Decrypts into `out`; the payload size, or -1 when it does not open."""
+    length = packet.number_at + header.number_size
+    return keys.aead.open(header.number, packet.address, length, packet.address + length, packet.size - length, out)

@@ -1,0 +1,245 @@
+"""Taking a datagram apart and acting on its frames (RFC 9000 12, 19)."""
+
+from app.core.quic.ranges import Ranges
+from app.platform.linux.quic.packet import APPLICATION, HANDSHAKE, INITIAL, Received, Unmasked, open_payload, split_packet, unmask
+from app.platform.linux.quic.space import F_MAX_DATA, F_MAX_STREAM_DATA, F_RESET, F_RETIRE_ID, Frame, Space
+from app.platform.linux.quic.state import STREAM_WINDOW, State, WINDOW
+from app.platform.linux.quic.streams import RecvStream
+from app.platform.linux.quic.wire import Cursor
+
+
+def receive_datagram(q: State, address: int, size: int, now: int) -> None:
+    """Raises ValueError on a protocol violation."""
+    datagram = Cursor(address, size)
+    while datagram.left() > 0:
+        try:
+            packet = split_packet(datagram, len(q.own_id))
+        except ValueError:
+            return                            # trailing garbage is ignored
+        if packet.kind < 0:
+            continue
+        index = 0 if packet.kind == INITIAL else (1 if packet.kind == HANDSHAKE else 2)
+        space = q.spaces[index]
+        if space.ready:
+            _receive_packet(q, space, packet, now)
+        if q.error != "":
+            return
+
+
+def _rotate(q: State, number: int) -> None:
+    """The peer moved to the next keys: follow it (RFC 9001 6)."""
+    space = q.spaces[2]
+    if q.has_old:
+        q.old_rx.aead.free()
+    q.old_rx = space.rx
+    q.has_old = True
+    space.tx.aead.free()
+    space.rx = q.next_rx
+    space.tx = q.next_tx
+    q.next_rx = space.rx.updated()
+    q.next_tx = space.tx.updated()
+    q.phase ^= 1
+    q.phase_start = number
+
+
+def _receive_packet(q: State, space: Space, packet: Received, now: int) -> None:
+    try:
+        header = unmask(packet, space.rx, space.largest_seen + 1)
+    except ValueError:
+        return
+    keys = space.rx
+    update = False
+    if packet.kind == APPLICATION and header.phase != q.phase:
+        if q.has_old and header.number < q.phase_start:
+            keys = q.old_rx
+        else:
+            keys = q.next_rx
+            update = True
+    size = open_payload(packet, header, keys, q.scratch)
+    if size < 0:
+        return
+    if update:
+        _rotate(q, header.number)
+    q.last_received = now
+    if space.received.contains(header.number):
+        return
+    if packet.kind == INITIAL and not q.heard:
+        q.peer_id = packet.source
+    q.heard = True
+    eliciting = _handle_frames(q, space, Cursor(q.scratch, size), now)
+    delay = 25000 if packet.kind == APPLICATION else 0
+    space.note_received(header.number, eliciting, now, delay)
+
+
+def _handle_ack(q: State, space: Space, c: Cursor, ecn: bool, now: int) -> None:
+    largest = c.varint()
+    ack_delay = c.varint() << q.peer.ack_delay_exponent
+    count = c.varint()
+    first = c.varint()
+    acked = Ranges()
+    low = largest - first
+    if low < 0 or count > 1024:
+        raise ValueError("bad ACK frame")
+    spans: list[int] = [low, largest + 1]
+    for i in range(count):
+        gap = c.varint()
+        length = c.varint()
+        high = low - gap - 2
+        low = high - length
+        if low < 0:
+            raise ValueError("bad ACK range")
+        spans.append(low)
+        spans.append(high + 1)
+    if ecn:
+        for i in range(3):
+            c.varint()
+    for i in range(len(spans) - 2, -1, -2):
+        acked.add(spans[i], spans[i + 1])
+    if largest >= space.next_number:
+        raise ValueError("acknowledged a packet never sent")
+    packets = space.take_acked(acked)
+    space.largest_acked = max(space.largest_acked, largest)
+    for sent in packets:
+        if sent.number == largest:
+            limit = q.peer.max_ack_delay_ms * 1000
+            q.rtt.update(now - sent.time, min(ack_delay, limit) if q.confirmed else ack_delay)
+        q.congestion.acked(sent.size, sent.time)
+        q.frames_acked(sent.frames, space)
+    if len(packets) > 0:
+        q.pto_count = 0
+    q.detect_losses(space, now)
+
+
+def _stream(q: State, id: int) -> RecvStream:
+    """The receiving side of stream `id`, created for one the server opens."""
+    if id in q.incoming:
+        return q.incoming[id]
+    if (id & 3) != 1:
+        raise ValueError("data on a stream the server may not use")
+    stream = RecvStream(id, STREAM_WINDOW)
+    q.incoming[id] = stream
+    q.new_streams.append(id)
+    return stream
+
+
+def _handle_stream(q: State, c: Cursor, kind: int) -> None:
+    id = c.varint()
+    offset = c.varint() if (kind & 4) != 0 else 0
+    size = c.varint() if (kind & 2) != 0 else c.left()
+    data = c.span(size)
+    if (id & 3) == 0 and id not in q.incoming:
+        return                                # our own stream, already closed
+    stream = _stream(q, id)
+    before = stream.highest
+    stream.add(offset, data, size, (kind & 1) != 0)
+    q.received_data += stream.highest - before
+    if q.received_data > q.receive_limit:
+        raise ValueError("connection flow control exceeded")
+    if q.receive_limit - q.received_data < WINDOW // 2:
+        q.receive_limit = q.received_data + WINDOW
+        q.control.append(Frame(F_MAX_DATA))
+    if stream.final_size < 0 and stream.limit - stream.highest < STREAM_WINDOW // 2:
+        stream.limit = stream.highest + STREAM_WINDOW
+        q.control.append(Frame(F_MAX_STREAM_DATA, id))
+
+
+def _new_id(q: State, c: Cursor) -> None:
+    number = c.varint()
+    retire = c.varint()
+    connection_id = c.values(c.byte())
+    c.span(16)
+    q.spare_ids[number] = connection_id
+    if retire <= q.peer_id_number:
+        return
+    best = -1
+    for key in list(q.spare_ids.keys()):
+        if key < retire:
+            q.spare_ids.pop(key)
+        elif best < 0 or key < best:
+            best = key
+    for old in range(q.peer_id_number, retire):
+        q.control.append(Frame(F_RETIRE_ID, old))
+    if best >= 0:
+        q.peer_id_number = best
+        q.peer_id = q.spare_ids.pop(best)
+
+
+def _handle_frames(q: State, space: Space, c: Cursor, now: int) -> bool:
+    """True when the packet asks to be acknowledged."""
+    eliciting = False
+    while c.left() > 0:
+        kind = c.varint()
+        if kind != 0 and kind != 2 and kind != 3 and kind != 28 and kind != 29:
+            eliciting = True
+        if kind == 0 or kind == 1:            # padding, ping
+            pass
+        elif kind == 2 or kind == 3:
+            _handle_ack(q, space, c, kind == 3, now)
+        elif kind == 6:
+            offset = c.varint()
+            size = c.varint()
+            space.crypto_in.add(offset, c.span(size), size, False)
+            data = space.crypto_in.take()
+            if len(data) > 0 and not q.tls.feed_quic_crypto(data):
+                q.error = "TLS: " + q.tls.error_message()
+                return eliciting
+        elif kind >= 8 and kind <= 15:
+            _handle_stream(q, c, kind)
+        elif kind == 4:                       # RESET_STREAM
+            id = c.varint()
+            c.varint()
+            c.varint()
+            if id in q.incoming:
+                q.incoming[id].reset = True
+        elif kind == 5:                       # STOP_SENDING
+            id = c.varint()
+            code = c.varint()
+            if id in q.outgoing:
+                stream = q.outgoing[id]
+                stream.stopped = True
+                q.control.append(Frame(F_RESET, id, stream.next, code))
+                q.drop_stream(id)
+        elif kind == 7:                       # NEW_TOKEN
+            c.span(c.varint())
+        elif kind == 16:
+            q.send_limit = max(q.send_limit, c.varint())
+        elif kind == 17:
+            id = c.varint()
+            limit = c.varint()
+            if id in q.outgoing:
+                q.outgoing[id].limit = max(q.outgoing[id].limit, limit)
+        elif kind == 18:                      # MAX_STREAMS, bidirectional
+            c.varint()
+        elif kind == 19:
+            q.uni_limit = max(q.uni_limit, c.varint())
+        elif kind == 20 or kind == 22 or kind == 23:
+            c.varint()
+        elif kind == 21:
+            c.varint()
+            c.varint()
+        elif kind == 24:
+            _new_id(q, c)
+        elif kind == 25:
+            c.varint()
+        elif kind == 26:
+            q.path_replies.append(c.values(8))
+        elif kind == 27:
+            c.span(8)
+        elif kind == 28 or kind == 29:
+            code = c.varint()
+            if kind == 28:
+                c.varint()
+            reason = c.values(c.varint())
+            text = ""
+            for value in reason:
+                text += chr(value) if value >= 32 and value < 127 else "?"
+            q.error = "closed by the gateway (" + str(code) + " " + text + ")"
+        elif kind == 30:                      # HANDSHAKE_DONE
+            q.confirmed = True
+            if q.spaces[1].ready:
+                q.spaces[1].discard(q.congestion)
+        elif kind == 48 or kind == 49:        # DATAGRAM: none expected
+            c.span(c.varint() if kind == 49 else c.left())
+        else:
+            raise ValueError("unknown frame " + str(kind))
+    return eliciting

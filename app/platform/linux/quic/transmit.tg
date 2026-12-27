@@ -1,0 +1,209 @@
+"""Building packets: acknowledgements, handshake bytes, control frames,
+datagrams and stream data, within the congestion window."""
+
+from app.core.quic.recovery import MAX_DATAGRAM
+from app.platform.linux.quic.packet import APPLICATION, HANDSHAKE, INITIAL, TAG, header_size, seal_packet
+from app.platform.linux.quic.space import F_CRYPTO, F_MAX_DATA, F_MAX_STREAM_DATA, F_PING, F_RESET, F_RETIRE_ID, F_STREAM, Frame, Sent, Space
+from app.platform.linux.quic.state import State
+from app.platform.linux.quic.streams import SendStream
+from app.platform.linux.quic.wire import write_frame, write_varint
+from app.platform.linux.sockets import send
+
+_KINDS = [INITIAL, HANDSHAKE, APPLICATION]
+
+
+def _write_ack(q: State, space: Space, now: int) -> None:
+    r = space.received
+    out = q.payload
+    last = r.count() - 1
+    largest = r.ends[last] - 1
+    write_varint(out, 2)
+    write_varint(out, largest)
+    write_varint(out, max(now - space.largest_seen_at, 0) >> 3)
+    write_varint(out, last)
+    write_varint(out, largest - r.starts[last])
+    for i in range(last - 1, -1, -1):
+        write_varint(out, r.starts[i + 1] - r.ends[i] - 1)
+        write_varint(out, r.ends[i] - r.starts[i] - 1)
+    space.ack_wanted = 0
+
+
+def _write_chunk(q: State, stream: SendStream, room: int, crypto: bool, frames: list[Frame]) -> int:
+    """One STREAM or CRYPTO frame from `stream`; returns the new bytes it
+    took from the connection's flow control."""
+    overhead = 1 + (0 if crypto else 8) + 8 + 2
+    if room <= overhead:
+        return 0
+    size = 0
+    fresh = 0
+    again = not stream.lost.empty()
+    if again:
+        offset = stream.lost.starts[0]
+        size = min(stream.lost.ends[0] - offset, room - overhead)
+    else:
+        offset = stream.next
+        size = min(stream.end(), stream.limit) - offset
+        size = max(min(size, room - overhead), 0)
+        if not crypto:
+            size = min(size, max(q.send_limit - q.sent_data, 0))
+    fin = not crypto and stream.fin and offset + size == stream.end()
+    if size == 0 and not fin:
+        return 0
+    out = q.payload
+    if crypto:
+        write_frame(out, 6, offset, size)
+    else:
+        write_varint(out, 8 | 2 | (4 if offset > 0 else 0) | (1 if fin else 0))
+        write_varint(out, stream.id)
+        if offset > 0:
+            write_varint(out, offset)
+        write_varint(out, size)
+    if size > 0:
+        out.put(stream.address(offset), size)
+    if again:
+        stream.lost.remove(offset, offset + size)
+    else:
+        stream.next = offset + size
+        fresh = 0 if crypto else size
+    if fin:
+        stream.fin_sent = True
+        stream.fin_lost = False
+    frames.append(Frame(F_CRYPTO if crypto else F_STREAM, stream.id, offset, size, fin))
+    return fresh
+
+
+def _write_control(q: State, room: int, frames: list[Frame]) -> None:
+    while len(q.control) > 0 and room - q.payload.size() > 32:
+        f = q.control.pop(0)
+        if f.kind == F_MAX_DATA:
+            write_frame(q.payload, 16, q.receive_limit)
+        elif f.kind == F_MAX_STREAM_DATA:
+            if f.id not in q.incoming:
+                continue
+            write_frame(q.payload, 17, f.id, q.incoming[f.id].limit)
+        elif f.kind == F_RESET:
+            write_frame(q.payload, 4, f.id, f.size, f.offset)
+        elif f.kind == F_RETIRE_ID:
+            write_frame(q.payload, 25, f.id)
+        frames.append(f)
+
+
+def _write_application(q: State, room: int, frames: list[Frame]) -> bool:
+    """Control frames, datagrams and stream data; True when any was written."""
+    before = q.payload.size()
+    while len(q.path_replies) > 0:
+        write_varint(q.payload, 27)
+        q.payload.values(q.path_replies.pop(0))
+    _write_control(q, room, frames)
+    while len(q.datagrams) > 0:
+        size = len(q.datagrams[0])
+        if q.payload.size() + size + 3 > room:
+            if q.payload.size() == before:
+                q.datagrams.pop(0)            # too large for any packet
+                continue
+            break
+        write_frame(q.payload, 49, size)
+        q.payload.values(q.datagrams.pop(0))
+    urgent: list[SendStream] = []
+    rest: list[SendStream] = []
+    for id in q.outgoing:
+        stream = q.outgoing[id]
+        if stream.pending():
+            if stream.priority > 0:
+                urgent.append(stream)
+            else:
+                rest.append(stream)
+    for stream in rest:
+        urgent.append(stream)
+    for stream in urgent:
+        left = room - q.payload.size()
+        if left < 32:
+            break
+        q.sent_data += _write_chunk(q, stream, left, False, frames)
+    return q.payload.size() > before
+
+
+def _send_packet(q: State, index: int, now: int, frames: list[Frame], eliciting: bool) -> None:
+    space = q.spaces[index]
+    kind = _KINDS[index]
+    if index == 0:
+        # a client's Initial fills the whole datagram
+        padded = MAX_DATAGRAM - header_size(kind, len(q.peer_id), len(q.own_id)) - TAG
+        while q.payload.size() < padded:
+            q.payload.byte(0)
+    q.out.clear()
+    number = space.next_number
+    space.next_number += 1
+    size = seal_packet(q.out, kind, space.tx, q.phase, q.peer_id, q.own_id, number, q.payload)
+    # a datagram the socket refuses counts as lost on the way
+    send(q.fd, q.out.at(), size)
+    q.last_sent = now
+    if eliciting:
+        space.in_flight.append(Sent(number, now, size, frames))
+        space.last_eliciting = now
+        q.congestion.sent(size)
+        if q.probes > 0:
+            q.probes -= 1
+    if index == 1 and q.spaces[0].ready:
+        q.spaces[0].discard(q.congestion)
+
+
+def _build(q: State, index: int, now: int) -> bool:
+    """Sends one packet of this space if there is anything to say."""
+    space = q.spaces[index]
+    if not space.ready:
+        return False
+    q.payload.clear()
+    frames: list[Frame] = []
+    crypto = space.crypto_out
+    data = crypto.pending()
+    if index == 2:
+        data = data or len(q.control) > 0 or len(q.datagrams) > 0 or len(q.path_replies) > 0
+        if not data:
+            for id in q.outgoing:
+                if q.outgoing[id].pending():
+                    data = True
+                    break
+    ack_due = space.ack_wanted > 0 and (index < 2 or space.ack_wanted >= 2 or now >= space.ack_deadline)
+    allowed = q.congestion.room() >= MAX_DATAGRAM or q.probes > 0
+    if not ack_due and not (data and allowed):
+        return False
+    room = MAX_DATAGRAM - header_size(_KINDS[index], len(q.peer_id), len(q.own_id)) - TAG
+    if space.ack_wanted > 0 and not space.received.empty():
+        _write_ack(q, space, now)
+    ack_bytes = q.payload.size()
+    if allowed:
+        if crypto.pending():
+            _write_chunk(q, crypto, room - q.payload.size(), True, frames)
+        if index == 2:
+            _write_application(q, room, frames)
+    eliciting = q.payload.size() > ack_bytes
+    if q.payload.size() == 0:
+        return False
+    _send_packet(q, index, now, frames, eliciting)
+    return True
+
+
+def ping(q: State, index: int, now: int) -> None:
+    """A packet that must be acknowledged, for keep-alive and probing."""
+    space = q.spaces[index]
+    q.payload.clear()
+    frames: list[Frame] = [Frame(F_PING)]
+    if space.ack_wanted > 0 and not space.received.empty():
+        _write_ack(q, space, now)
+    write_varint(q.payload, 1)
+    _send_packet(q, index, now, frames, True)
+
+
+def send_application(q: State, now: int) -> None:
+    """Sends whatever the caller put in the payload, at once (CONNECTION_CLOSE)."""
+    frames: list[Frame] = []
+    _send_packet(q, 2, now, frames, False)
+
+
+def transmit(q: State, now: int, budget: int = 256) -> bool:
+    """Sends what is due, at most `budget` packets; True when more is waiting."""
+    for index in range(3):
+        while budget > 0 and _build(q, index, now):
+            budget -= 1
+    return budget == 0

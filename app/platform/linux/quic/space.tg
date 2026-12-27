@@ -1,0 +1,136 @@
+"""One packet number space: what arrived (to acknowledge), what is in flight
+and the CRYPTO stream of its level."""
+
+from app.core.quic.ranges import Ranges
+from app.core.quic.recovery import Congestion, Rtt
+from app.platform.linux.quic.keys import Keys
+from app.platform.linux.quic.streams import RecvStream, SendStream
+
+# what a sent frame was, to know what to do when its packet is lost
+F_CRYPTO = 1
+F_STREAM = 2
+F_MAX_DATA = 3
+F_MAX_STREAM_DATA = 4
+F_MAX_STREAMS_BIDI = 5
+F_RESET = 6
+F_RETIRE_ID = 7
+F_PING = 8
+
+
+class Frame:
+    kind: int
+    id: int
+    offset: int
+    size: int
+    fin: bool
+
+    def __init__(self, kind: int, id: int = 0, offset: int = 0, size: int = 0, fin: bool = False):
+        self.kind = kind
+        self.id = id
+        self.offset = offset
+        self.size = size
+        self.fin = fin
+
+
+class Sent:
+    number: int
+    time: int
+    size: int
+    frames: list[Frame]
+
+    def __init__(self, number: int, time: int, size: int, frames: list[Frame]):
+        self.number = number
+        self.time = time
+        self.size = size
+        self.frames = frames
+
+
+class Space:
+    tx: Keys
+    rx: Keys
+    ready: bool               # keys installed and not yet discarded
+    next_number: int
+    largest_seen: int
+    largest_seen_at: int
+    received: Ranges
+    ack_wanted: int           # ack-eliciting packets not yet acknowledged
+    ack_deadline: int
+    in_flight: list[Sent]     # in packet number order
+    largest_acked: int
+    loss_time: int
+    last_eliciting: int
+    crypto_out: SendStream
+    crypto_in: RecvStream
+
+    def __init__(self):
+        self.ready = False
+        self.next_number = 0
+        self.largest_seen = -1
+        self.largest_seen_at = 0
+        self.received = Ranges()
+        self.ack_wanted = 0
+        self.ack_deadline = 0
+        self.in_flight = []
+        self.largest_acked = -1
+        self.loss_time = 0
+        self.last_eliciting = 0
+        self.crypto_out = SendStream(0, 1 << 40, 0)
+        self.crypto_in = RecvStream(0, 1048576)
+
+    def install(self, tx: Keys, rx: Keys) -> None:
+        self.tx = tx
+        self.rx = rx
+        self.ready = True
+
+    def note_received(self, number: int, eliciting: bool, now: int, delay: int) -> None:
+        self.received.add(number, number + 1)
+        self.received.keep_newest(24)
+        if number > self.largest_seen:
+            self.largest_seen = number
+            self.largest_seen_at = now
+        if eliciting:
+            self.ack_wanted += 1
+            if self.ack_wanted == 1:
+                self.ack_deadline = now + delay
+
+    def take_acked(self, acked: Ranges) -> list[Sent]:
+        """Removes and returns the packets an ACK frame covers."""
+        out: list[Sent] = []
+        if acked.empty() or len(self.in_flight) == 0:
+            return out
+        lowest = acked.starts[0]
+        highest = acked.ends[acked.count() - 1]
+        keep: list[Sent] = []
+        for packet in self.in_flight:
+            if packet.number >= lowest and packet.number < highest and acked.contains(packet.number):
+                out.append(packet)
+            else:
+                keep.append(packet)
+        self.in_flight = keep
+        return out
+
+    def take_lost(self, rtt: Rtt, now: int) -> list[Sent]:
+        """Packets three behind the largest acknowledged, or sent too long ago."""
+        out: list[Sent] = []
+        self.loss_time = 0
+        if self.largest_acked < 0:
+            return out
+        delay = rtt.loss_delay()
+        keep: list[Sent] = []
+        for packet in self.in_flight:
+            if packet.number < self.largest_acked and (self.largest_acked - packet.number >= 3 or now - packet.time >= delay):
+                out.append(packet)
+                continue
+            if packet.number < self.largest_acked and (self.loss_time == 0 or packet.time + delay < self.loss_time):
+                self.loss_time = packet.time + delay
+            keep.append(packet)
+        self.in_flight = keep
+        return out
+
+    def discard(self, congestion: Congestion) -> None:
+        for packet in self.in_flight:
+            congestion.forget(packet.size)
+        self.in_flight = []
+        self.ready = False
+        self.ack_wanted = 0
+        self.loss_time = 0

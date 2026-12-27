@@ -1,0 +1,48 @@
+"""Connects to a gateway over QUIC, sends a Hello and prints what comes back.
+Run by test/agent/quic_check.ps1."""
+
+import sys
+from app.core.protocol.gateway import CAP_DEVICE_KEY, Framer, Hello, Message, framed, hello_message
+from app.platform.linux.process import now_ms
+from app.platform.linux.quic.connection import quic_open
+from app.platform.linux.sockets import Poll
+
+
+def main() -> None:
+    args = sys.argv[len(sys.argv) - 2:len(sys.argv)]      # linux omits argv[0]
+    started = now_ms()
+    try:
+        link = quic_open("127.0.0.1", int(args[0]), "daomai-gateway", "daomai/1", [], True)
+    except RuntimeError as problem:
+        print("FAIL " + str(problem))
+        sys.exit(1)
+    print("handshake " + str(now_ms() - started) + " ms")
+    control = link.open_bi(10)
+    hello = Hello()
+    hello.device_id = "quiccheck"
+    hello.token = args[1]
+    hello.model = "check"
+    link.write(control, framed(hello_message(hello)))
+    framer = Framer()
+    poll = Poll()
+    welcomed = False
+    end = now_ms() + 12000
+    while link.error() == "" and now_ms() < end:
+        link.run()
+        framer.feed(link.read(control))
+        there, data = framer.next()
+        if there:
+            message = Message(data)
+            print("message " + str(message.kind))
+            welcomed = welcomed or message.kind == 11
+        poll.clear()
+        link.watch(poll)
+        poll.wait(link.wait_ms(100))
+    print("state: " + (link.error() if link.error() != "" else "alive after 12 s"))
+    ok = welcomed and link.error() == ""
+    link.close(0, "bye")
+    print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
+
+
+main()

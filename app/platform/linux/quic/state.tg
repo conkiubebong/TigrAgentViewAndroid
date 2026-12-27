@@ -1,0 +1,139 @@
+"""The data of one client connection, shared by the receive and transmit
+sides."""
+
+import mem
+from tls import Connection
+from app.core.quic.params import TransportParams
+from app.core.quic.recovery import Congestion, Rtt
+from app.platform.linux.memory import Buf
+from app.platform.linux.quic.keys import Keys, initial_level
+from app.platform.linux.quic.space import F_CRYPTO, F_MAX_DATA, F_MAX_STREAM_DATA, F_RESET, F_RETIRE_ID, F_STREAM, Frame, Space
+from app.platform.linux.quic.streams import RecvStream, SendStream
+
+WINDOW = 4194304              # connection receive window
+STREAM_WINDOW = 1048576
+
+
+def own_params() -> TransportParams:
+    own = TransportParams()
+    own.max_idle_ms = 5000
+    own.max_udp_payload = 1452
+    own.max_data = WINDOW
+    own.stream_bidi_local = STREAM_WINDOW
+    own.stream_bidi_remote = STREAM_WINDOW
+    own.stream_uni = 65536
+    own.streams_bidi = 4096
+    own.streams_uni = 3
+    own.max_ack_delay_ms = 25
+    return own
+
+
+class State:
+    fd: int
+    tls: Connection
+    spaces: list[Space]       # initial, handshake, application
+    own_id: list[int]
+    peer_id: list[int]
+    peer_id_number: int       # its NEW_CONNECTION_ID sequence
+    spare_ids: dict[int, list[int]]
+    heard: bool               # a packet from the server has been processed
+    peer: TransportParams
+    own: TransportParams
+    rtt: Rtt
+    congestion: Congestion
+    send_limit: int           # the peer's MAX_DATA
+    sent_data: int            # new stream bytes sent
+    outgoing: dict[int, SendStream]
+    incoming: dict[int, RecvStream]
+    new_streams: list[int]    # opened by the server, not yet taken
+    uni_opened: int
+    uni_limit: int
+    datagrams: list[list[int]]
+    receive_limit: int        # the MAX_DATA advertised
+    received_data: int
+    control: list[Frame]      # flow control and housekeeping frames to send
+    path_replies: list[list[int]]
+    phase: int                # key phase of the application level
+    phase_start: int          # first packet number received in this phase
+    next_tx: Keys
+    next_rx: Keys
+    old_rx: Keys
+    has_old: bool
+    confirmed: bool           # HANDSHAKE_DONE seen
+    error: str
+    probes: int               # packets allowed past the congestion window
+    pto_count: int
+    last_received: int
+    last_sent: int
+    out: Buf                  # datagram being built
+    payload: Buf
+    scratch: int              # decrypted packet
+
+    def __init__(self, tls: Connection, own_id: list[int], peer_id: list[int]):
+        self.fd = -1
+        self.tls = tls
+        self.own_id = own_id
+        self.peer_id = peer_id
+        self.peer_id_number = 0
+        self.spare_ids = {}
+        self.heard = False
+        self.peer = TransportParams()
+        self.own = own_params()
+        self.rtt = Rtt()
+        self.congestion = Congestion()
+        self.spaces = [Space(), Space(), Space()]
+        level = initial_level(peer_id)
+        self.spaces[0].install(level.tx, level.rx)
+        self.send_limit = 0
+        self.sent_data = 0
+        self.outgoing = {}
+        self.incoming = {}
+        self.new_streams = []
+        self.uni_opened = 0
+        self.uni_limit = 0
+        self.datagrams = []
+        self.receive_limit = WINDOW
+        self.received_data = 0
+        self.control = []
+        self.path_replies = []
+        self.phase = 0
+        self.phase_start = 0
+        self.has_old = False
+        self.confirmed = False
+        self.error = ""
+        self.probes = 0
+        self.pto_count = 0
+        self.last_received = 0
+        self.last_sent = 0
+        self.out = Buf()
+        self.payload = Buf()
+        self.scratch = mem.alloc(65536)
+
+    def drop_stream(self, id: int) -> None:
+        stream = self.outgoing.pop(id)
+        stream.free()
+
+    def frames_acked(self, frames: list[Frame], space: Space) -> None:
+        for f in frames:
+            if f.kind == F_CRYPTO:
+                space.crypto_out.acknowledge(f.offset, f.size, False)
+            elif f.kind == F_STREAM and f.id in self.outgoing:
+                stream = self.outgoing[f.id]
+                stream.acknowledge(f.offset, f.size, f.fin)
+                if stream.finished():
+                    self.drop_stream(f.id)
+
+    def frames_lost(self, frames: list[Frame], space: Space) -> None:
+        for f in frames:
+            if f.kind == F_CRYPTO:
+                space.crypto_out.lose(f.offset, f.size, False)
+            elif f.kind == F_STREAM:
+                if f.id in self.outgoing:
+                    self.outgoing[f.id].lose(f.offset, f.size, f.fin)
+            elif f.kind == F_MAX_DATA or f.kind == F_MAX_STREAM_DATA or f.kind == F_RESET or f.kind == F_RETIRE_ID:
+                self.control.append(f)
+
+    def detect_losses(self, space: Space, now: int) -> None:
+        for packet in space.take_lost(self.rtt, now):
+            self.congestion.lost(packet.size, packet.time, now)
+            self.frames_lost(packet.frames, space)

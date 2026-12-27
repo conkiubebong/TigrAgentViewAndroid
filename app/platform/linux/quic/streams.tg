@@ -1,0 +1,145 @@
+"""Stream state: bytes waiting to be sent or acknowledged, and reassembly of
+what arrives."""
+
+import mem
+from app.core.quic.ranges import Ranges
+from app.platform.linux.memory import Buf, list_of
+
+
+class SendStream:
+    """`data` holds the bytes from `base` on; everything below is acknowledged."""
+    id: int
+    data: Buf
+    base: int
+    next: int                 # first byte never sent
+    fin: bool
+    fin_sent: bool
+    fin_acked: bool
+    fin_lost: bool
+    acked: Ranges
+    lost: Ranges
+    limit: int                # the peer's MAX_STREAM_DATA
+    priority: int             # higher is sent first
+    stopped: bool             # reset: nothing more goes out
+
+    def __init__(self, id: int, limit: int, priority: int):
+        self.id = id
+        self.data = Buf()
+        self.base = 0
+        self.next = 0
+        self.fin = False
+        self.fin_sent = False
+        self.fin_acked = False
+        self.fin_lost = False
+        self.acked = Ranges()
+        self.lost = Ranges()
+        self.limit = limit
+        self.priority = priority
+        self.stopped = False
+
+    def end(self) -> int:
+        return self.base + self.data.size()
+
+    def address(self, offset: int) -> int:
+        return self.data.at() + (offset - self.base)
+
+    def pending(self) -> bool:
+        if self.stopped:
+            return False
+        if not self.lost.empty() or self.fin_lost:
+            return True
+        if self.next < self.end() and self.next < self.limit:
+            return True
+        return self.fin and not self.fin_sent and self.next == self.end()
+
+    def acknowledge(self, offset: int, size: int, fin: bool) -> None:
+        if fin:
+            self.fin_acked = True
+            self.fin_lost = False
+        self.acked.add(offset, offset + size)
+        self.lost.remove(offset, offset + size)
+        if not self.acked.empty() and self.acked.starts[0] <= self.base:
+            done = self.acked.ends[0] - self.base
+            if done > 0:
+                self.data.drop(done)
+                self.base += done
+
+    def lose(self, offset: int, size: int, fin: bool) -> None:
+        if fin and not self.fin_acked:
+            self.fin_lost = True
+        start = max(offset, self.base)
+        if offset + size > start:
+            self.lost.add(start, offset + size)
+            for i in range(self.acked.count()):
+                self.lost.remove(self.acked.starts[i], self.acked.ends[i])
+
+    def finished(self) -> bool:
+        return self.stopped or (self.fin_acked and self.base == self.end())
+
+    def free(self) -> None:
+        self.data.free()
+
+
+class RecvStream:
+    id: int
+    next: int                 # first byte not yet received in order
+    held: dict[int, list[int]]
+    ready: list[int]          # in order, not yet taken
+    final_size: int           # -1 until the FIN is seen
+    limit: int                # what was advertised
+    highest: int
+    reset: bool
+
+    def __init__(self, id: int, limit: int):
+        self.id = id
+        self.next = 0
+        self.held = {}
+        self.ready = []
+        self.final_size = -1
+        self.limit = limit
+        self.highest = 0
+        self.reset = False
+
+    def _append(self, values: list[int], skip: int) -> None:
+        for i in range(skip, len(values)):
+            self.ready.append(values[i])
+        self.next += len(values) - skip
+
+    def add(self, offset: int, address: int, size: int, fin: bool) -> None:
+        """Raises ValueError when the peer exceeds what was advertised."""
+        end = offset + size
+        if end > self.limit:
+            raise ValueError("stream flow control exceeded")
+        self.highest = max(self.highest, end)
+        if fin:
+            self.final_size = end
+        if end <= self.next:
+            return
+        if offset > self.next:
+            if len(self.held) < 4096 and (offset not in self.held or len(self.held[offset]) < size):
+                self.held[offset] = list_of(address, size)
+            return
+        skip = self.next - offset
+        for i in range(skip, size):
+            self.ready.append(mem.read_u8(address + i))
+        self.next = end
+        self._drain()
+
+    def _drain(self) -> None:
+        moved = True
+        while moved and len(self.held) > 0:
+            moved = False
+            for offset in list(self.held.keys()):
+                if offset <= self.next:
+                    values = self.held.pop(offset)
+                    if offset + len(values) > self.next:
+                        self._append(values, self.next - offset)
+                        moved = True
+
+    def take(self) -> list[int]:
+        out = self.ready
+        self.ready = []
+        return out
+
+    def complete(self) -> bool:
+        return self.reset or self.final_size == self.next

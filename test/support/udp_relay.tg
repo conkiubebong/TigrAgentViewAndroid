@@ -1,0 +1,90 @@
+"""Test helper for a phone that cannot send UDP to the PC: datagrams on
+127.0.0.1:PORT go through a TCP connection to the same port (adb reverse),
+each with a two-byte length. test/agent/udp_relay.py is the other end."""
+
+import mem
+import sys
+from app.platform.linux.memory import Buf
+from app.platform.linux.sockets import Poll, receive, send, tcp_connect
+
+
+@extern("C", dll="libc.so", name="socket")
+def _socket(domain: i32, kind: i32, protocol: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="bind")
+def _bind(fd: i32, address: int, size: u32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="connect")
+def _connect(fd: i32, address: int, size: u32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so", name="recvfrom")
+def _recvfrom(fd: i32, buf: int, size: usize, flags: i32, address: int, length: int) -> isize:
+    pass
+
+
+def main() -> None:
+    port = int(sys.argv[len(sys.argv) - 1])
+    udp = int(_socket(i32(2), i32(2), i32(0)))
+    address = mem.alloc(16)
+    for i in range(16):
+        mem.write_u8(address + i, 0)
+    mem.write_u16(address, 2)
+    for i, value in enumerate([port >> 8, port & 255, 127, 0, 0, 1]):
+        mem.write_u8(address + 2 + i, value)
+    if int(_bind(i32(udp), address, u32(16))) != 0:
+        print("cannot bind")
+        sys.exit(1)
+    tcp = tcp_connect("127.0.0.1", port, 5000)
+    if tcp < 0:
+        print("cannot reach the PC")
+        sys.exit(1)
+    print("relay ready")
+    peer = mem.alloc(16)
+    length = mem.alloc(4)
+    block = mem.alloc(65536)
+    pending = Buf()
+    out = Buf()
+    connected = False
+    poll = Poll()
+    while True:
+        poll.clear()
+        poll.add(udp)
+        poll.add(tcp, out.size() > 0)
+        poll.wait(1000)
+        while True:
+            mem.write_u32(length, 16)
+            got = int(_recvfrom(i32(udp), block, usize(65536), i32(64), peer, length))
+            if got <= 0:
+                break
+            _connect(i32(udp), peer, u32(16))      # replies go to the latest client
+            connected = True
+            out.number(got, 2)
+            out.put(block, got)
+        while out.size() > 0:
+            sent = send(tcp, out.at(), out.size())
+            if sent < 0:
+                sys.exit(0)
+            if sent == 0:
+                break
+            out.drop(sent)
+        while True:
+            got = receive(tcp, block, 65536)
+            if got < 0:
+                sys.exit(0)
+            if got == 0:
+                break
+            pending.put(block, got)
+        while pending.size() >= 2 and pending.size() >= 2 + pending.read_number(0, 2):
+            size = pending.read_number(0, 2)
+            if connected:
+                send(udp, pending.at() + 2, size)
+            pending.drop(2 + size)
+
+
+main()

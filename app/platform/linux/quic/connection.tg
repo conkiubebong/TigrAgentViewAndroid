@@ -1,0 +1,275 @@
+"""A QUIC v1 client connection (RFC 9000, 9001, 9002) over a connected UDP
+socket, driven by the caller's poll loop. The server is known by the SHA-256
+of its certificate."""
+
+import mem
+from tls import ClientConfig, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, new_client_quic
+from app.core.quic.params import encode_params, parse_params
+from app.platform.linux.crypto import sha256
+from app.platform.linux.fd import close
+from app.platform.linux.files import random_bytes
+from app.platform.linux.process import mono_us, now_ms, wall_ms
+from app.platform.linux.quic.keys import Level
+from app.platform.linux.quic.receive import receive_datagram
+from app.platform.linux.quic.state import State, own_params
+from app.platform.linux.quic.streams import RecvStream, SendStream
+from app.platform.linux.quic.transmit import ping, send_application, transmit
+from app.platform.linux.quic.wire import write_frame
+from app.platform.linux.sockets import Poll, receive, udp_connect
+
+_KEEP_ALIVE_US = 1000000
+_IDLE_US = 5000000
+
+
+class QuicConnection:
+    q: State
+    block: int                # an arriving datagram
+    busy: bool                # more to send than one turn allows
+
+    def __init__(self, q: State):
+        self.q = q
+        self.block = mem.alloc(65536)
+        self.busy = False
+
+    def error(self) -> str:
+        return self.q.error
+
+    def established(self) -> bool:
+        return self.q.spaces[2].ready
+
+    def fingerprint(self) -> list[int]:
+        chain = self.q.tls.peer_certificates()
+        if len(chain) == 0:
+            empty: list[int] = []
+            return empty
+        return sha256(chain[0])
+
+    def _advance_handshake(self) -> None:
+        """Install the keys TLS has derived and queue its next messages."""
+        q = self.q
+        if q.spaces[2].ready and not q.tls.is_handshake_complete():
+            return
+        secrets = q.tls.traffic_secrets()
+        big = q.tls.cipher_suite() == TLS_AES_256_GCM_SHA384
+        hash_bits = 384 if big else 256
+        key_size = 32 if big else 16
+        if not q.spaces[1].ready and not q.confirmed and len(secrets[1]) > 0 and q.spaces[2].next_number == 0 and not q.spaces[2].ready:
+            level = Level(secrets[0], secrets[1], hash_bits, key_size)
+            q.spaces[1].install(level.tx, level.rx)
+        while True:
+            data = q.tls.take_quic_crypto()
+            if len(data) == 0:
+                break
+            space = q.spaces[0 if q.tls.last_quic_crypto_level() == 0 else 1]
+            space.crypto_out.data.values(data)
+        if not q.spaces[2].ready and q.tls.is_handshake_complete():
+            try:
+                q.peer = parse_params(q.tls.peer_transport_parameters())
+            except ValueError:
+                q.error = "bad transport parameters"
+                return
+            app = Level(secrets[2], secrets[3], hash_bits, key_size)
+            q.spaces[2].install(app.tx, app.rx)
+            q.next_tx = app.tx.updated()
+            q.next_rx = app.rx.updated()
+            q.send_limit = q.peer.max_data
+            q.uni_limit = q.peer.streams_uni
+
+    def watch(self, poll: Poll) -> None:
+        poll.add(self.q.fd)
+
+    def wait_ms(self, longest: int) -> int:
+        """How long the caller's poll may sleep."""
+        if self.busy:
+            return 0
+        q = self.q
+        now = mono_us()
+        until = now + longest * 1000
+        for space in q.spaces:
+            if not space.ready:
+                continue
+            if space.ack_wanted > 0:
+                until = min(until, space.ack_deadline)
+            if space.loss_time > 0:
+                until = min(until, space.loss_time)
+            if len(space.in_flight) > 0:
+                until = min(until, space.last_eliciting + self._probe_timeout())
+        return max((until - now + 999) // 1000, 0)
+
+    def _probe_timeout(self) -> int:
+        q = self.q
+        delay = q.peer.max_ack_delay_ms * 1000 if q.spaces[2].ready else 0
+        return q.rtt.probe_timeout(delay) << min(q.pto_count, 6)
+
+    def _timers(self, now: int) -> None:
+        q = self.q
+        if now - q.last_received > _IDLE_US:
+            q.error = "idle timeout"
+            return
+        for index in range(3):
+            space = q.spaces[index]
+            if not space.ready:
+                continue
+            if space.loss_time > 0 and now >= space.loss_time:
+                q.detect_losses(space, now)
+            elif len(space.in_flight) > 0 and now - space.last_eliciting >= self._probe_timeout():
+                # probe: send the oldest data again, past the window
+                q.pto_count += 1
+                q.probes = 2
+                q.frames_lost(space.in_flight[0].frames, space)
+                ping(q, index, now)
+        if q.spaces[2].ready:
+            if now - q.spaces[2].last_eliciting >= _KEEP_ALIVE_US:
+                ping(q, 2, now)
+        elif now - q.last_sent >= self._probe_timeout():
+            # the server may be waiting for more bytes before it may send
+            q.pto_count += 1
+            ping(q, 1 if q.spaces[1].ready else 0, now)
+
+    def run(self) -> None:
+        """Receive, act on timers and send; never blocks."""
+        q = self.q
+        if q.error != "":
+            return
+        now = mono_us()
+        for turn in range(512):
+            got = receive(q.fd, self.block, 65536)
+            if got <= 0:
+                break                         # -1: an ICMP error, left to the idle timer
+            try:
+                receive_datagram(q, self.block, got, now)
+                self._advance_handshake()
+            except ValueError as problem:
+                q.error = "protocol: " + str(problem)
+            if q.error != "":
+                return
+        self._timers(now)
+        if q.error == "":
+            self.busy = transmit(q, now, 64)
+
+    # ── streams ─────────────────────────────────────────────────────────
+
+    def open_bi(self, priority: int) -> int:
+        """The control stream: the only one this client opens in both ways."""
+        q = self.q
+        q.outgoing[0] = SendStream(0, q.peer.stream_bidi_remote, priority)
+        q.incoming[0] = RecvStream(0, q.own.stream_bidi_local)
+        return 0
+
+    def open_uni(self) -> int:
+        """A new one-way stream, or -1 while the server allows no more."""
+        q = self.q
+        if q.uni_opened >= q.uni_limit:
+            return -1
+        id = 2 + 4 * q.uni_opened
+        q.uni_opened += 1
+        q.outgoing[id] = SendStream(id, q.peer.stream_uni, 0)
+        return id
+
+    def write(self, id: int, data: list[int]) -> None:
+        if id in self.q.outgoing:
+            self.q.outgoing[id].data.values(data)
+
+    def write_at(self, id: int, address: int, size: int) -> None:
+        if id in self.q.outgoing:
+            self.q.outgoing[id].data.put(address, size)
+
+    def finish(self, id: int) -> None:
+        if id in self.q.outgoing:
+            self.q.outgoing[id].fin = True
+
+    def read(self, id: int) -> list[int]:
+        if id in self.q.incoming:
+            return self.q.incoming[id].take()
+        empty: list[int] = []
+        return empty
+
+    def unsent(self) -> int:
+        """Stream bytes queued but never sent: the measure of congestion."""
+        total = 0
+        for id in self.q.outgoing:
+            stream = self.q.outgoing[id]
+            total += stream.end() - stream.next
+        return total
+
+    def send_datagram(self, data: list[int]) -> bool:
+        if self.q.peer.max_datagram < len(data) + 3 or len(self.q.datagrams) >= 32:
+            return False
+        self.q.datagrams.append(data)
+        return True
+
+    def close(self, code: int, reason: str) -> None:
+        q = self.q
+        if q.fd < 0:
+            return
+        if q.spaces[2].ready and q.error == "":
+            # an application close, sent once
+            q.payload.clear()
+            write_frame(q.payload, 29, code, len(reason))
+            for ch in reason:
+                q.payload.byte(ord(ch))
+            send_application(q, mono_us())
+        close(q.fd)
+        q.fd = -1
+        for space in q.spaces:
+            if space.ready:
+                space.tx.aead.free()
+                space.rx.aead.free()
+        for id in list(q.outgoing.keys()):
+            q.drop_stream(id)
+        q.out.free()
+        q.payload.free()
+        mem.free(q.scratch)
+        mem.free(self.block)
+
+
+def quic_open(host: str, port: int, server_name: str, alpn: str, pin: list[int], datagrams: bool, timeout_ms: int = 5000) -> QuicConnection:
+    """Connects and finishes the handshake; raises RuntimeError on failure.
+    An empty `pin` accepts any certificate: the caller records it (first use)."""
+    fd = udp_connect(host, port)
+    if fd < 0:
+        raise RuntimeError("cannot resolve " + host)
+    own_id = random_bytes(8)
+    peer_id = random_bytes(8)
+    own = own_params()
+    if datagrams:
+        own.max_datagram = 65535
+    config = ClientConfig(server_name)
+    config.alpn = [alpn]
+    config.suites = [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384]
+    config.seed = random_bytes(48)
+    config.now_ms = wall_ms()
+    config.use_system_roots = False
+    config.check_hostname = False
+    config.quic_params = encode_params(own, own_id)
+    if len(pin) == 32:
+        config.pinned_certs = [pin]
+    else:
+        config.insecure_skip_verify = True
+    state = State(new_client_quic(config), own_id, peer_id)
+    state.fd = fd
+    state.own = own
+    state.last_received = mono_us()
+    state.last_sent = state.last_received
+    out = QuicConnection(state)
+    out._advance_handshake()
+    deadline = now_ms() + timeout_ms
+    poll = Poll()
+    while state.error == "" and not out.established():
+        out.run()
+        if out.established():
+            break
+        poll.clear()
+        out.watch(poll)
+        poll.wait(out.wait_ms(100))
+        if now_ms() > deadline:
+            state.error = "QUIC handshake timed out"
+    # the client's Finished is queued: send it
+    if state.error == "":
+        out.run()
+    mem.free(poll.entries)
+    if state.error != "":
+        reason = state.error
+        out.close(0, "")
+        raise RuntimeError(reason)
+    return out

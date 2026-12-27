@@ -1,0 +1,83 @@
+"""Round-trip estimate and congestion window (RFC 9002), times in microseconds."""
+
+MAX_DATAGRAM = 1200
+_INITIAL_WINDOW = 32 * MAX_DATAGRAM
+_MINIMUM_WINDOW = 4 * MAX_DATAGRAM
+_GRANULARITY = 1000
+_INITIAL_RTT = 100000
+
+
+class Rtt:
+    latest: int
+    smoothed: int
+    variance: int
+    lowest: int
+    sampled: bool
+
+    def __init__(self):
+        self.latest = _INITIAL_RTT
+        self.smoothed = _INITIAL_RTT
+        self.variance = _INITIAL_RTT // 2
+        self.lowest = _INITIAL_RTT
+        self.sampled = False
+
+    def update(self, latest: int, ack_delay: int) -> None:
+        latest = max(latest, 1)
+        self.latest = latest
+        if not self.sampled:
+            self.sampled = True
+            self.smoothed = latest
+            self.lowest = latest
+            self.variance = latest // 2
+            return
+        self.lowest = min(self.lowest, latest)
+        adjusted = latest - ack_delay if latest >= self.lowest + ack_delay else latest
+        self.variance = (3 * self.variance + abs(self.smoothed - adjusted)) // 4
+        self.smoothed = (7 * self.smoothed + adjusted) // 8
+
+    def loss_delay(self) -> int:
+        return max(9 * max(self.latest, self.smoothed) // 8, _GRANULARITY)
+
+    def probe_timeout(self, max_ack_delay: int) -> int:
+        return self.smoothed + max(4 * self.variance, _GRANULARITY) + max_ack_delay
+
+
+class Congestion:
+    """NewReno with a gentler cut (0.7): the link is a LAN or a VPN."""
+    window: int
+    threshold: int
+    in_flight: int
+    recovery_start: int       # packets sent before this do not cut again
+
+    def __init__(self):
+        self.window = _INITIAL_WINDOW
+        self.threshold = 1 << 40
+        self.in_flight = 0
+        self.recovery_start = 0
+
+    def room(self) -> int:
+        return self.window - self.in_flight
+
+    def sent(self, size: int) -> None:
+        self.in_flight += size
+
+    def forget(self, size: int) -> None:
+        self.in_flight = max(self.in_flight - size, 0)
+
+    def acked(self, size: int, sent_at: int) -> None:
+        self.forget(size)
+        if sent_at <= self.recovery_start:
+            return
+        if self.window < self.threshold:
+            self.window += size
+        else:
+            self.window += MAX_DATAGRAM * size // self.window
+        self.window = min(self.window, 16777216)
+
+    def lost(self, size: int, sent_at: int, now: int) -> None:
+        self.forget(size)
+        if sent_at <= self.recovery_start:
+            return
+        self.recovery_start = now
+        self.threshold = max(self.window * 7 // 10, _MINIMUM_WINDOW)
+        self.window = self.threshold

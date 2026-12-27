@@ -1,0 +1,83 @@
+"""A set of integers kept as sorted, disjoint half-open ranges: received packet
+numbers, and the stream bytes that were acknowledged or must be sent again."""
+
+
+class Ranges:
+    starts: list[int]
+    ends: list[int]
+
+    def __init__(self):
+        self.starts = []
+        self.ends = []
+
+    def empty(self) -> bool:
+        return len(self.starts) == 0
+
+    def count(self) -> int:
+        return len(self.starts)
+
+    def add(self, start: int, end: int) -> None:
+        if end <= start:
+            return
+        n = len(self.starts)
+        # most additions extend or follow the last range
+        if n > 0 and start >= self.starts[n - 1]:
+            if start <= self.ends[n - 1]:
+                if end > self.ends[n - 1]:
+                    self.ends[n - 1] = end
+            else:
+                self.starts.append(start)
+                self.ends.append(end)
+            return
+        starts: list[int] = []
+        ends: list[int] = []
+        i = 0
+        while i < n and self.ends[i] < start:
+            starts.append(self.starts[i])
+            ends.append(self.ends[i])
+            i += 1
+        while i < n and self.starts[i] <= end:
+            start = min(start, self.starts[i])
+            end = max(end, self.ends[i])
+            i += 1
+        starts.append(start)
+        ends.append(end)
+        while i < n:
+            starts.append(self.starts[i])
+            ends.append(self.ends[i])
+            i += 1
+        self.starts = starts
+        self.ends = ends
+
+    def remove(self, start: int, end: int) -> None:
+        if end <= start or len(self.starts) == 0:
+            return
+        starts: list[int] = []
+        ends: list[int] = []
+        for i in range(len(self.starts)):
+            a = self.starts[i]
+            b = self.ends[i]
+            if b <= start or a >= end:
+                starts.append(a)
+                ends.append(b)
+                continue
+            if a < start:
+                starts.append(a)
+                ends.append(start)
+            if b > end:
+                starts.append(end)
+                ends.append(b)
+        self.starts = starts
+        self.ends = ends
+
+    def contains(self, value: int) -> bool:
+        for i in range(len(self.starts) - 1, -1, -1):
+            if value >= self.starts[i]:
+                return value < self.ends[i]
+        return False
+
+    def keep_newest(self, limit: int) -> None:
+        extra = len(self.starts) - limit
+        if extra > 0:
+            self.starts = self.starts[extra:len(self.starts)]
+            self.ends = self.ends[extra:len(self.ends)]

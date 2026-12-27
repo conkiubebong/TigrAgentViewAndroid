@@ -1,0 +1,70 @@
+"""Reading a decrypted packet and writing frames into a byte queue."""
+
+import mem
+from app.core.quic.params import varint_size
+from app.platform.linux.memory import Buf, list_of
+
+
+class Cursor:
+    """A span of native memory read from the front; raises ValueError past
+    its end."""
+    at: int
+    end: int
+
+    def __init__(self, at: int, size: int):
+        self.at = at
+        self.end = at + size
+
+    def left(self) -> int:
+        return self.end - self.at
+
+    def byte(self) -> int:
+        if self.at >= self.end:
+            raise ValueError("packet too short")
+        value = mem.read_u8(self.at)
+        self.at += 1
+        return value
+
+    def number(self, count: int) -> int:
+        value = 0
+        for i in range(count):
+            value = (value << 8) | self.byte()
+        return value
+
+    def varint(self) -> int:
+        first = self.byte()
+        value = first & 63
+        for i in range((1 << (first >> 6)) - 1):
+            value = (value << 8) | self.byte()
+        return value
+
+    def span(self, size: int) -> int:
+        """The address of the next `size` bytes, which are skipped."""
+        if size < 0 or size > self.end - self.at:
+            raise ValueError("field runs past the packet")
+        start = self.at
+        self.at += size
+        return start
+
+    def values(self, size: int) -> list[int]:
+        return list_of(self.span(size), size)
+
+
+def write_varint(out: Buf, value: int) -> None:
+    size = varint_size(value)
+    if size == 1:
+        out.byte(value)
+        return
+    prefix = 1 if size == 2 else (2 if size == 4 else 3)
+    out.byte((prefix << 6) | (value >> (8 * (size - 1))))
+    out.number(value, size - 1)
+
+
+def write_frame(out: Buf, kind: int, first: int, second: int = -1, third: int = -1) -> None:
+    """A frame made of its type and up to three integers."""
+    write_varint(out, kind)
+    write_varint(out, first)
+    if second >= 0:
+        write_varint(out, second)
+    if third >= 0:
+        write_varint(out, third)

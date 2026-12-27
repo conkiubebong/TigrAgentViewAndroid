@@ -1,0 +1,125 @@
+"""Variable-length integers and the transport parameters (RFC 9000 16, 18)."""
+
+
+def varint_size(value: int) -> int:
+    if value < 64:
+        return 1
+    if value < 16384:
+        return 2
+    if value < 1073741824:
+        return 4
+    return 8
+
+
+def put_varint(out: list[int], value: int) -> None:
+    size = varint_size(value)
+    prefix = 0 if size == 1 else (1 if size == 2 else (2 if size == 4 else 3))
+    out.append((prefix << 6) | ((value >> (8 * (size - 1))) & 63))
+    for i in range(size - 2, -1, -1):
+        out.append((value >> (8 * i)) & 255)
+
+
+def read_varint(data: list[int], at: int) -> tuple[int, int]:
+    """(value, next position); raises ValueError past the end."""
+    if at >= len(data):
+        raise ValueError("short varint")
+    first = data[at]
+    size = 1 << (first >> 6)
+    if at + size > len(data):
+        raise ValueError("short varint")
+    value = first & 63
+    for i in range(1, size):
+        value = (value << 8) | data[at + i]
+    return (value, at + size)
+
+
+class TransportParams:
+    """What matters of the peer's parameters; the defaults are the RFC's."""
+    max_idle_ms: int
+    max_udp_payload: int
+    max_data: int
+    stream_bidi_local: int    # for streams the sender of the parameters opened
+    stream_bidi_remote: int   # for streams its peer opened
+    stream_uni: int
+    streams_bidi: int
+    streams_uni: int
+    ack_delay_exponent: int
+    max_ack_delay_ms: int
+    max_datagram: int         # 0: no datagrams
+
+    def __init__(self):
+        self.max_idle_ms = 0
+        self.max_udp_payload = 65527
+        self.max_data = 0
+        self.stream_bidi_local = 0
+        self.stream_bidi_remote = 0
+        self.stream_uni = 0
+        self.streams_bidi = 0
+        self.streams_uni = 0
+        self.ack_delay_exponent = 3
+        self.max_ack_delay_ms = 25
+        self.max_datagram = 0
+
+
+def parse_params(data: list[int]) -> TransportParams:
+    out = TransportParams()
+    at = 0
+    while at < len(data):
+        key, at = read_varint(data, at)
+        size, at = read_varint(data, at)
+        if size > len(data) - at:
+            raise ValueError("transport parameter runs past the end")
+        value = 0
+        if size > 0 and size <= 8 and (data[at] >> 6) < 4 and (1 << (data[at] >> 6)) == size:
+            value, unused = read_varint(data, at)
+        at += size
+        if key == 1:
+            out.max_idle_ms = value
+        elif key == 3:
+            out.max_udp_payload = value
+        elif key == 4:
+            out.max_data = value
+        elif key == 5:
+            out.stream_bidi_local = value
+        elif key == 6:
+            out.stream_bidi_remote = value
+        elif key == 7:
+            out.stream_uni = value
+        elif key == 8:
+            out.streams_bidi = value
+        elif key == 9:
+            out.streams_uni = value
+        elif key == 10:
+            out.ack_delay_exponent = value
+        elif key == 11:
+            out.max_ack_delay_ms = value
+        elif key == 32:
+            out.max_datagram = value
+    return out
+
+
+def _number(out: list[int], key: int, value: int) -> None:
+    put_varint(out, key)
+    put_varint(out, varint_size(value))
+    put_varint(out, value)
+
+
+def encode_params(own: TransportParams, source_id: list[int]) -> list[int]:
+    out: list[int] = []
+    _number(out, 1, own.max_idle_ms)
+    _number(out, 3, own.max_udp_payload)
+    _number(out, 4, own.max_data)
+    _number(out, 5, own.stream_bidi_local)
+    _number(out, 6, own.stream_bidi_remote)
+    _number(out, 7, own.stream_uni)
+    _number(out, 8, own.streams_bidi)
+    _number(out, 9, own.streams_uni)
+    _number(out, 11, own.max_ack_delay_ms)
+    _number(out, 14, 2)
+    if own.max_datagram > 0:
+        _number(out, 32, own.max_datagram)
+    put_varint(out, 15)
+    put_varint(out, len(source_id))
+    for value in source_id:
+        out.append(value)
+    return out
