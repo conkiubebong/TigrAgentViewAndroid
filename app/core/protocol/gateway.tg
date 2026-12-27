@@ -1,0 +1,240 @@
+"""Agent <-> gateway messages: the envelope, the control-stream framing and
+the header in front of every access unit."""
+
+from app.core.protocol.wire import Fields, Writer
+
+VERSION = 1
+MAX_ENVELOPE = 1048576
+MAX_AU = 8388608
+
+# payload field numbers of the envelope
+HELLO = 10
+WELCOME = 11
+HEARTBEAT = 12
+VIDEO_SESSION = 13
+SET_TIER = 14
+REQUEST_IDR = 15
+INPUT = 16
+ERROR = 17
+RPC = 18
+RPC_RESULT = 19
+CLIPBOARD = 20
+FILE_OP = 21
+PING = 22
+PONG = 23
+SET_AUDIO = 24
+SET_SCREEN = 25
+SET_LARGE = 26
+SET_VIDEO = 27
+
+CAP_DEVICE_KEY = 1
+CAP_AUDIO = 2
+CAP_DUAL_STREAM = 4
+CAP_CLIP_ACK = 8
+CAP_ON_DEMAND_VIDEO = 16
+
+AU_FLAG_KEY = 1
+AU_FLAG_AUDIO = 2
+AU_FLAG_LARGE = 4
+AU_HEADER_LEN = 16
+
+
+class Tier:
+    """Video settings; 0 keeps the current value."""
+    max_size: int
+    bit_rate: int
+    max_fps: int
+    soft_bitrate: bool
+    preserve_size: bool
+
+    def __init__(self, max_size: int = 0, bit_rate: int = 0, max_fps: int = 0):
+        self.max_size = max_size
+        self.bit_rate = bit_rate
+        self.max_fps = max_fps
+        self.soft_bitrate = False
+        self.preserve_size = False
+
+
+class Screen:
+    """The size and density to keep on the phone; off leaves it alone."""
+    on: bool
+    width: int
+    height: int
+    dpi: int
+
+    def __init__(self, on: bool = False, width: int = 0, height: int = 0, dpi: int = 0):
+        self.on = on
+        self.width = width
+        self.height = height
+        self.dpi = dpi
+
+
+def read_tier(data: list[int]) -> Tier:
+    f = Fields(data)
+    tier = Tier(f.number(1), f.number(2), f.number(3))
+    tier.soft_bitrate = f.flag(4)
+    tier.preserve_size = f.flag(5)
+    return tier
+
+
+def read_screen(data: list[int]) -> Screen:
+    f = Fields(data)
+    return Screen(f.flag(1), f.number(2), f.number(3), f.number(4))
+
+
+class Message:
+    """One envelope: `kind` is the payload field (0 = none), `body` its fields."""
+    request_id: int
+    kind: int
+    body: Fields
+
+    def __init__(self, data: list[int]):
+        """Raises ValueError on bytes that are not an envelope."""
+        outer = Fields(data)
+        self.request_id = outer.number(2)
+        self.kind = 0
+        inner: list[int] = []
+        for item in outer.items:
+            if item.number >= HELLO and item.number <= SET_VIDEO:
+                self.kind = item.number
+                inner = item.data
+        self.body = Fields(inner)
+
+
+def envelope(kind: int, body: Writer, request_id: int = 0) -> list[int]:
+    out = Writer()
+    out.number(1, VERSION)
+    out.number(2, request_id)
+    out.message_bytes(kind, body.data)
+    return out.data
+
+
+def framed(message: list[int]) -> list[int]:
+    """With the u32 length the control stream puts in front."""
+    size = len(message)
+    out = [(size >> 24) & 255, (size >> 16) & 255, (size >> 8) & 255, size & 255]
+    for item in message:
+        out.append(item)
+    return out
+
+
+class Framer:
+    """Cuts a byte stream back into envelopes."""
+    pending: list[int]
+
+    def __init__(self):
+        self.pending = []
+
+    def feed(self, data: list[int]) -> None:
+        for item in data:
+            self.pending.append(item)
+
+    def next(self) -> tuple[bool, list[int]]:
+        """(False, []) until a whole envelope is there. Raises ValueError on
+        one that is too large."""
+        none: list[int] = []
+        if len(self.pending) < 4:
+            return (False, none)
+        size = (self.pending[0] << 24) | (self.pending[1] << 16) | (self.pending[2] << 8) | self.pending[3]
+        if size > MAX_ENVELOPE:
+            raise ValueError("envelope too large: " + str(size))
+        if len(self.pending) < 4 + size:
+            return (False, none)
+        message = self.pending[4:4 + size]
+        self.pending = self.pending[4 + size:len(self.pending)]
+        return (True, message)
+
+
+def au_header(flags: int, generation: int, pts_us: int) -> list[int]:
+    out = [1, flags, 0, 0]
+    for i in range(3, -1, -1):
+        out.append((generation >> (i * 8)) & 255)
+    for i in range(7, -1, -1):
+        out.append((pts_us >> (i * 8)) & 255)
+    return out
+
+
+class Hello:
+    device_id: str
+    token: str
+    model: str
+    android_release: str
+    sdk: int
+    agent_version: str
+    device_key: str
+    caps: int
+    apk_sha: str
+
+    def __init__(self):
+        self.device_id = ""
+        self.token = ""
+        self.model = ""
+        self.android_release = ""
+        self.sdk = 0
+        self.agent_version = ""
+        self.device_key = ""
+        self.caps = 0
+        self.apk_sha = ""
+
+
+def hello_message(h: Hello) -> list[int]:
+    body = Writer()
+    body.text(1, h.device_id)
+    body.text(2, h.token)
+    body.text(3, h.model)
+    body.text(4, h.android_release)
+    body.number(5, h.sdk)
+    body.text(6, h.agent_version)
+    body.text(7, h.device_key)
+    body.number(8, h.caps)
+    body.text(9, h.apk_sha)
+    return envelope(HELLO, body)
+
+
+def heartbeat_message(uptime_ms: int, restarts: int, running: bool, dropped: int, stalled: bool) -> list[int]:
+    body = Writer()
+    body.number(1, uptime_ms)
+    body.number(2, restarts)
+    body.flag(3, running)
+    body.number(4, dropped)
+    body.flag(5, stalled)
+    return envelope(HEARTBEAT, body)
+
+
+def video_session_message(generation: int, width: int, height: int, large: bool) -> list[int]:
+    body = Writer()
+    body.number(1, generation)
+    body.number(2, width)
+    body.number(3, height)
+    body.flag(4, large)
+    return envelope(VIDEO_SESSION, body)
+
+
+def rpc_result_message(request_id: int, ok: bool, result: str, error: str) -> list[int]:
+    body = Writer()
+    body.flag(1, ok)
+    body.text(2, result)
+    body.text(3, error)
+    return envelope(RPC_RESULT, body, request_id)
+
+
+def clipboard_message(text: str, ack: int) -> list[int]:
+    body = Writer()
+    body.text(1, text)
+    body.number(2, ack)
+    return envelope(CLIPBOARD, body)
+
+
+def pong_message(ping_id: int, mono_us: int) -> list[int]:
+    body = Writer()
+    body.number(1, ping_id)
+    body.number(2, mono_us)
+    return envelope(PONG, body)
+
+
+def file_op_message(op: str, path: str, size: int) -> list[int]:
+    body = Writer()
+    body.text(1, op)
+    body.text(2, path)
+    body.number(3, size)
+    return envelope(FILE_OP, body)

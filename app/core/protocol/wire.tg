@@ -1,0 +1,157 @@
+"""The part of protobuf the gateway protocol uses: varints and
+length-delimited fields. Zero values are left out, as prost does."""
+
+_VARINT = 0
+_FIXED64 = 1
+_BYTES = 2
+_FIXED32 = 5
+_MIN_INT = -9223372036854775807 - 1
+
+
+def text_bytes(text: str) -> list[int]:
+    raw: list[u8] = text.encode_utf8z()
+    out: list[int] = []
+    for i in range(len(raw) - 1):
+        out.append(int(raw[i]))
+    return out
+
+
+def bytes_text(data: list[int]) -> str:
+    """UTF-8; raises ValueError on bad bytes."""
+    raw: list[u8] = []
+    for value in data:
+        raw.append(u8(value))
+    return raw.decode_utf8()
+
+
+def put_varint(out: list[int], value: int) -> None:
+    """A negative int64 takes ten bytes, its two's complement."""
+    if value >= 0:
+        while value > 127:
+            out.append((value & 127) | 128)
+            value >>= 7
+        out.append(value)
+        return
+    for i in range(9):
+        out.append(((value >> (7 * i)) & 127) | 128)
+    out.append(1)
+
+
+class Writer:
+    data: list[int]
+
+    def __init__(self):
+        self.data = []
+
+    def _key(self, field: int, kind: int) -> None:
+        put_varint(self.data, (field << 3) | kind)
+
+    def number(self, field: int, value: int) -> None:
+        if value != 0:
+            self._key(field, _VARINT)
+            put_varint(self.data, value)
+
+    def flag(self, field: int, value: bool) -> None:
+        self.number(field, 1 if value else 0)
+
+    def blob(self, field: int, value: list[int]) -> None:
+        if len(value) > 0:
+            self.message_bytes(field, value)
+
+    def text(self, field: int, value: str) -> None:
+        if value != "":
+            self.message_bytes(field, text_bytes(value))
+
+    def message_bytes(self, field: int, value: list[int]) -> None:
+        """A nested message: written even when it is empty."""
+        self._key(field, _BYTES)
+        put_varint(self.data, len(value))
+        for item in value:
+            self.data.append(item)
+
+
+class Field:
+    number: int
+    value: int                # varint and fixed fields
+    data: list[int]           # length-delimited fields
+
+    def __init__(self, number: int, value: int, data: list[int]):
+        self.number = number
+        self.value = value
+        self.data = data
+
+
+class Fields:
+    """The fields of one message; a repeated scalar keeps the last value."""
+    items: list[Field]
+
+    def __init__(self, data: list[int]):
+        """Raises ValueError when the bytes are not a protobuf message."""
+        self.items = []
+        at = 0
+        while at < len(data):
+            key, at = _varint(data, at)
+            number = key >> 3
+            kind = key & 7
+            value = 0
+            inner: list[int] = []
+            if number <= 0:
+                raise ValueError("bad field number")
+            if kind == _VARINT:
+                value, at = _varint(data, at)
+            elif kind == _BYTES:
+                size, at = _varint(data, at)
+                if size < 0 or size > len(data) - at:
+                    raise ValueError("field runs past the message")
+                inner = data[at:at + size]
+                at += size
+            elif kind == _FIXED64 or kind == _FIXED32:
+                width = 8 if kind == _FIXED64 else 4
+                if width > len(data) - at:
+                    raise ValueError("field runs past the message")
+                at += width
+            else:
+                raise ValueError("unsupported wire type")
+            self.items.append(Field(number, value, inner))
+
+    def _find(self, number: int) -> int:
+        for i in range(len(self.items) - 1, -1, -1):
+            if self.items[i].number == number:
+                return i
+        return -1
+
+    def has(self, number: int) -> bool:
+        return self._find(number) >= 0
+
+    def number(self, number: int) -> int:
+        i = self._find(number)
+        return 0 if i < 0 else self.items[i].value
+
+    def flag(self, number: int) -> bool:
+        return self.number(number) != 0
+
+    def blob(self, number: int) -> list[int]:
+        i = self._find(number)
+        if i < 0:
+            empty: list[int] = []
+            return empty
+        return self.items[i].data
+
+    def text(self, number: int) -> str:
+        return bytes_text(self.blob(number))
+
+
+def _varint(data: list[int], at: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while at < len(data) and shift < 70:
+        byte = data[at]
+        at += 1
+        if shift < 63:
+            value |= (byte & 127) << shift
+        elif (byte & 1) != 0:
+            value += _MIN_INT
+        if byte < 128:
+            return (value, at)
+        shift += 7
+    raise ValueError("bad varint")

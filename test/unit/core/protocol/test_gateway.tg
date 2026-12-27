@@ -1,0 +1,104 @@
+import sys
+from app.core.protocol.gateway import *
+from app.core.protocol.wire import Fields, Writer, put_varint
+
+
+class Tally:
+    failed: int
+
+    def __init__(self):
+        self.failed = 0
+
+
+TALLY = Tally()
+
+
+def check(name: str, ok: bool) -> None:
+    print(("PASS " if ok else "FAIL ") + name)
+    if not ok:
+        TALLY.failed += 1
+
+
+def check_wire() -> None:
+    out: list[int] = []
+    put_varint(out, 300)
+    check("varint", out == [172, 2])
+    body = Writer()
+    body.number(2, -2)
+    check("negative int64", body.data == [16, 254, 255, 255, 255, 255, 255, 255, 255, 255, 1])
+    check("negative reads back", Fields(body.data).number(2) == -2)
+    empty = Writer()
+    empty.number(1, 0)
+    empty.text(2, "")
+    check("zero values are left out", len(empty.data) == 0)
+
+
+def check_envelope() -> None:
+    # Envelope{version 1, request_id 5, RpcResult{ok true, result "x"}}
+    data = rpc_result_message(5, True, "x", "")
+    check("rpc result bytes", data == [8, 1, 16, 5, 154, 1, 5, 8, 1, 18, 1, 120])
+    m = Message(data)
+    check("decode", m.kind == RPC_RESULT and m.request_id == 5 and m.body.flag(1) and m.body.text(2) == "x")
+    h = Hello()
+    h.device_id = "máy-1"
+    h.sdk = 36
+    h.caps = 31
+    m = Message(hello_message(h))
+    check("hello", m.kind == HELLO and m.body.text(1) == "máy-1" and m.body.number(5) == 36 and m.body.number(8) == 31)
+    tier = Writer()
+    tier.number(1, 960)
+    tier.number(2, 1500000)
+    tier.flag(4, True)
+    large = Writer()
+    large.flag(1, True)
+    large.message_bytes(2, tier.data)
+    m = Message(envelope(SET_LARGE, large))
+    got = read_tier(m.body.blob(2))
+    check("nested tier", m.kind == SET_LARGE and m.body.flag(1) and got.max_size == 960 and got.bit_rate == 1500000 and got.soft_bitrate and got.max_fps == 0)
+    m = Message(envelope(SET_VIDEO, Writer()))
+    check("empty payload keeps its kind", m.kind == SET_VIDEO and not m.body.flag(1))
+
+
+def check_framing() -> None:
+    one = pong_message(7, 123456789)
+    two = video_session_message(3, 464, 1008, True)
+    stream = framed(one)
+    for item in framed(two):
+        stream.append(item)
+    framer = Framer()
+    got: list[int] = []
+    for i in range(len(stream)):
+        framer.feed([stream[i]])
+        ok, message = framer.next()
+        if ok:
+            got.append(Message(message).kind)
+    check("frames byte by byte", got == [PONG, VIDEO_SESSION])
+    framer.feed([0, 16, 0, 1])
+    refused = False
+    try:
+        framer.next()
+    except ValueError:
+        refused = True
+    check("oversized envelope", refused)
+    check("au header", au_header(AU_FLAG_KEY, 7, 258) == [1, 1, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 1, 2])
+
+
+def check_bad_input() -> None:
+    refused = 0
+    for data in [[8], [18, 5, 1], [0, 1], [11], [8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]]:
+        try:
+            Message(data)
+        except ValueError:
+            refused += 1
+    check("bad bytes are refused", refused == 5)
+
+
+def main() -> None:
+    check_wire()
+    check_envelope()
+    check_framing()
+    check_bad_input()
+    sys.exit(TALLY.failed)
+
+
+main()
