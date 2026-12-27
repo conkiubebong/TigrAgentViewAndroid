@@ -28,8 +28,34 @@ The QUIC v1 client is part of this repository (`app/core/quic`,
 .\tools\build.ps1          # writes work\daomai.apk (fetches modules on first use)
 ```
 
-Needs the Android SDK (build tools, platform 36), a JDK and the `tigr_android`
-module (`-TigrAndroid <path>`). Without `-Keystore` a debug key is used.
+Needs DaoMai 0.2.53, the Android SDK (build-tools 34.0.0, platform 35) and a
+JDK. The JNI bindings are in `vendor/tigr_android`. Without `-Keystore` a debug
+key is used.
+
+## Measured
+
+On one Android 16 phone (1080x2340), against the Java agent with Rust helpers
+(versionCode 74), medians in ms:
+
+| Daemon request | Java/Rust | Tigr |
+| --- | --- | --- |
+| screenshot | 248-254 | 201-206 |
+| findcolor | 62-64 | 4.5-5.6 |
+| findimage | 550-570 | 256-288 |
+
+Idle for 20 s the daemon used 69 MB PSS before and 77 MB after; that was taken
+before the leak fixes, which lowered the Tigr native heap from 23 MB to about
+3 MB under load. The APK is 2.4 MB (the old one 1.6 MB; `libapp.so` is stored
+uncompressed).
+
+## Limits
+
+- arm64-v8a only.
+- The gateway applies its screen setting (by default 1080x2340 at 420 dpi) to
+  every phone, as the Rust agent did.
+- DaoMai 0.2.53 does not free a temporary passed straight into some calls
+  (`f(q.pop(0))`, `f(Message(data))`): bind it to a local first.
+- The agent still grew about 170 KB over 6 minutes of continuous load.
 
 ## Test
 
