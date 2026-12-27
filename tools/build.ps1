@@ -1,4 +1,4 @@
-# Builds work/daomai.apk. Android SDK tools only package it (aapt2, zipalign,
+﻿# Builds work/daomai.apk. Android SDK tools only package it (aapt2, zipalign,
 # apksigner); every byte of code comes from Tigr.
 param([string]$Daomai = 'daomai', [string]$TigrAndroid = 'E:\github\tigr_android',
     [int]$VersionCode = 1, [string]$VersionName = '1.0',
@@ -31,7 +31,7 @@ Copy-Item "$root\app", "$TigrAndroid\android" $stage -Recurse
 Invoke-Step 'libapp.so' { & $Daomai build --manifest-path "$stage\tigr.toml" --lib --target=android-arm64 --release -o "$out\lib\arm64-v8a\libapp.so" }
 
 # the gateway agent: an executable under a library name, so Android extracts it
-Invoke-Step 'agent' { & "$PSScriptRoot\build_agent.ps1" -Daomai $Daomai -Out "$out\lib\arm64-v8a\libdaomai_agent.so" }
+Invoke-Step 'agent' { & "$PSScriptRoot\build_agent.ps1" -Daomai $Daomai -Out "$out\lib\arm64-v8a\libdaomai_agent.so" -TigrAndroid $TigrAndroid }
 
 # APK
 [IO.File]::WriteAllText("$out\assets\dmv_build.txt", "$VersionCode")

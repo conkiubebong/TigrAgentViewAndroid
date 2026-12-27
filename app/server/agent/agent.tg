@@ -2,6 +2,7 @@
 
 import time
 from app.core.agent.file_policy import PRIVATE_DIR
+from app.platform.android.device.proxy import proxy
 from app.platform.linux.files import random_bytes
 from app.platform.linux.process import ignore_signals, now_ms
 from app.platform.linux.run import run
@@ -22,7 +23,17 @@ def _jitter(limit_ms: int) -> int:
     return value % (limit_ms + 1)
 
 
+def _router_command(args: list[str]) -> int:
+    """One-shot proxy commands the panel runs through the shell: they ask the
+    router and exit, never starting a session."""
+    reply = proxy(args[0], args[1] if len(args) > 1 else "", args[2] if len(args) > 2 else "")
+    print(reply)
+    return 1 if reply.startswith("err ") else 0
+
+
 def agent_main(args: list[str]) -> int:
+    if len(args) > 0 and args[0] in ["set-proxy", "clear-proxy", "bypass", "get-bypass-lists", "status"]:
+        return _router_command(args)
     try:
         settings = parse_settings(args)
     except ValueError as problem:
