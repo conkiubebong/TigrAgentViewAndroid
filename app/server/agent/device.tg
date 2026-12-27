@@ -12,10 +12,16 @@ VERSION = "1.0.0-tigr"
 
 
 def number_or(text: str, other: int) -> int:
-    try:
-        return int(text)
-    except ValueError:
+    # checked here: on the phone int("") traps past the except below
+    body = text.strip()
+    if body.startswith("-"):
+        body = body[1:len(body)]
+    if body == "":
         return other
+    for ch in body:
+        if ch < "0" or ch > "9":
+            return other
+    return int(text.strip())
 
 
 def getprop(name: str) -> str:
