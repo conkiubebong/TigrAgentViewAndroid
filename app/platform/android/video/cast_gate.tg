@@ -4,24 +4,37 @@ import mem
 import time
 from android.cmem import c_text
 from app.platform.android.video.cast_net import Outbox
+from app.platform.linux.cword import c_word, from_word
 
 _IDLE_LIMIT = 15.0
 
-@extern("C", dll="libc.so")
-def mkdir(path: int, mode: u32) -> i32:
+@extern("C", dll="libc.so", name="mkdir")
+def _abi_mkdir(path: usize, mode: u32) -> i32:
     pass
+
+def mkdir(path: int, mode: u32) -> i32:
+    return _abi_mkdir(c_word(path), mode)
 
 @extern("C", dll="libc.so", name="open")
-def _open(path: int, flags: i32, mode: i32) -> i32:
+def _abi__open(path: usize, flags: i32, mode: i32) -> i32:
     pass
 
-@extern("C", dll="libc.so")
-def fcntl(fd: i32, command: i32, argument: int) -> i32:
+def _open(path: int, flags: i32, mode: i32) -> i32:
+    return _abi__open(c_word(path), flags, mode)
+
+@extern("C", dll="libc.so", name="fcntl")
+def _abi_fcntl(fd: i32, command: i32, argument: usize) -> i32:
     pass
+
+def fcntl(fd: i32, command: i32, argument: int) -> i32:
+    return _abi_fcntl(fd, command, c_word(argument))
 
 @extern("C", dll="libc.so", name="__errno")
-def _errno() -> int:
+def _abi__errno() -> usize:
     pass
+
+def _errno() -> int:
+    return from_word(_abi__errno())
 
 
 class FileLock:

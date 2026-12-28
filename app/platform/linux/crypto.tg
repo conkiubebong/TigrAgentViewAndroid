@@ -4,46 +4,71 @@ instructions, which video at several Mbit/s needs."""
 
 import mem
 from app.platform.linux.memory import block_of, c_string, list_of, utf8
+from app.platform.linux.cword import c_word, from_word
 
 
-@extern("C", dll="libdl.so")
+@extern("C", dll="libdl.so", name="dlopen")
+def _abi_dlopen(name: usize, mode: i32) -> usize:
+    pass
+
 def dlopen(name: int, mode: i32) -> int:
+    return from_word(_abi_dlopen(c_word(name), mode))
+
+
+@extern("C", dll="libdl.so", name="dlsym")
+def _abi_dlsym(handle: usize, name: usize) -> usize:
     pass
 
-
-@extern("C", dll="libdl.so")
 def dlsym(handle: int, name: int) -> int:
-    pass
+    return from_word(_abi_dlsym(c_word(handle), c_word(name)))
 
 
 @extern("C", indirect=True)
+def _abi__call0(f: int) -> usize:
+    pass
+
 def _call0(f: int) -> int:
-    pass
+    return from_word(_abi__call0(f))
 
 
 @extern("C", indirect=True)
+def _abi__call3(f: int, a: usize, b: usize, c: usize) -> usize:
+    pass
+
 def _call3(f: int, a: int, b: int, c: int) -> int:
-    pass
+    return from_word(_abi__call3(f, c_word(a), c_word(b), c_word(c)))
 
 
 @extern("C", indirect=True)
+def _abi__call4(f: int, a: usize, b: usize, c: usize, d: usize) -> usize:
+    pass
+
 def _call4(f: int, a: int, b: int, c: int, d: int) -> int:
-    pass
+    return from_word(_abi__call4(f, c_word(a), c_word(b), c_word(c), c_word(d)))
 
 
 @extern("C", indirect=True)
+def _abi__call5(f: int, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize:
+    pass
+
 def _call5(f: int, a: int, b: int, c: int, d: int, e: int) -> int:
-    pass
+    return from_word(_abi__call5(f, c_word(a), c_word(b), c_word(c), c_word(d), c_word(e)))
 
 
 @extern("C", indirect=True)
+def _abi__call6(f: int, a: usize, b: usize, c: usize, d: usize, e: usize, g: usize) -> usize:
+    pass
+
 def _call6(f: int, a: int, b: int, c: int, d: int, e: int, g: int) -> int:
-    pass
+    return from_word(_abi__call6(f, c_word(a), c_word(b), c_word(c), c_word(d), c_word(e), c_word(g)))
 
 
 @extern("C", indirect=True)
-def _call7(f: int, a: int, b: int, c: int, d: int, e: int, g: int, h: int) -> int:
+def _abi__call7(f: int, a: usize, b: usize, c: usize, d: usize, e: usize, g: usize, h: usize) -> usize:
     pass
+
+def _call7(f: int, a: int, b: int, c: int, d: int, e: int, g: int, h: int) -> int:
+    return from_word(_abi__call7(f, c_word(a), c_word(b), c_word(c), c_word(d), c_word(e), c_word(g), c_word(h)))
 
 
 class Library:

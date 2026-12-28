@@ -3,21 +3,31 @@
 import mem
 from app.platform.linux.fd import close, EINTR, errno
 from app.platform.linux.memory import block_of, c_string, c_text_at, list_of, text_of_bytes
+from app.platform.linux.cword import c_word, from_word, pointer_bytes
 
 
 @extern("C", dll="libc.so", name="read")
-def _read(fd: i32, buf: int, size: usize) -> isize:
+def _abi__read(fd: i32, buf: usize, size: usize) -> isize:
     pass
+
+def _read(fd: i32, buf: int, size: usize) -> isize:
+    return _abi__read(fd, c_word(buf), size)
 
 
 @extern("C", dll="libc.so", name="write")
-def _write(fd: i32, buf: int, size: usize) -> isize:
+def _abi__write(fd: i32, buf: usize, size: usize) -> isize:
     pass
+
+def _write(fd: i32, buf: int, size: usize) -> isize:
+    return _abi__write(fd, c_word(buf), size)
 
 
 @extern("C", dll="libc.so", name="open")
-def _open(path: int, flags: i32, mode: u32) -> i32:
+def _abi__open(path: usize, flags: i32, mode: u32) -> i32:
     pass
+
+def _open(path: int, flags: i32, mode: u32) -> i32:
+    return _abi__open(c_word(path), flags, mode)
 
 
 @extern("C", dll="libc.so", name="fsync")
@@ -26,58 +36,92 @@ def _fsync(fd: i32) -> i32:
 
 
 @extern("C", dll="libc.so", name="rename")
-def _rename(source: int, target: int) -> i32:
+def _abi__rename(source: usize, target: usize) -> i32:
     pass
+
+def _rename(source: int, target: int) -> i32:
+    return _abi__rename(c_word(source), c_word(target))
 
 
 @extern("C", dll="libc.so", name="unlink")
-def _unlink(path: int) -> i32:
+def _abi__unlink(path: usize) -> i32:
     pass
+
+def _unlink(path: int) -> i32:
+    return _abi__unlink(c_word(path))
 
 
 @extern("C", dll="libc.so", name="rmdir")
-def _rmdir(path: int) -> i32:
+def _abi__rmdir(path: usize) -> i32:
     pass
+
+def _rmdir(path: int) -> i32:
+    return _abi__rmdir(c_word(path))
 
 
 @extern("C", dll="libc.so", name="mkdir")
-def _mkdir(path: int, mode: u32) -> i32:
+def _abi__mkdir(path: usize, mode: u32) -> i32:
     pass
+
+def _mkdir(path: int, mode: u32) -> i32:
+    return _abi__mkdir(c_word(path), mode)
 
 
 @extern("C", dll="libc.so", name="chmod")
-def _chmod(path: int, mode: u32) -> i32:
+def _abi__chmod(path: usize, mode: u32) -> i32:
     pass
+
+def _chmod(path: int, mode: u32) -> i32:
+    return _abi__chmod(c_word(path), mode)
 
 
 @extern("C", dll="libc.so", name="opendir")
-def _opendir(path: int) -> int:
+def _abi__opendir(path: usize) -> usize:
     pass
+
+def _opendir(path: int) -> int:
+    return from_word(_abi__opendir(c_word(path)))
 
 
 @extern("C", dll="libc.so", name="readdir64")
-def _readdir(directory: int) -> int:
+def _abi__readdir(directory: usize) -> usize:
     pass
+
+def _readdir(directory: int) -> int:
+    return from_word(_abi__readdir(c_word(directory)))
 
 
 @extern("C", dll="libc.so", name="closedir")
-def _closedir(directory: int) -> i32:
+def _abi__closedir(directory: usize) -> i32:
     pass
+
+def _closedir(directory: int) -> i32:
+    return _abi__closedir(c_word(directory))
 
 
 @extern("C", dll="libc.so", name="uname")
-def _uname(out: int) -> i32:
+def _abi__uname(out: usize) -> i32:
     pass
+
+def _uname(out: int) -> i32:
+    return _abi__uname(c_word(out))
 
 
 @extern("C", dll="libc.so", name="lstat")
-def _lstat(path: int, out: int) -> i32:
+def _abi__lstat(path: usize, out: usize) -> i32:
     pass
+
+def _lstat(path: int, out: int) -> i32:
+    return _abi__lstat(c_word(path), c_word(out))
 
 
 @extern("C", dll="libc.so", name="syscall")
-def _syscall5(number: int, a: int, b: int, c: int, d: int, e: int) -> int:
+def _abi__syscall5(number: i32, a: i32, b: usize, c: i32, d: i32, e: usize) -> i32:
     pass
+
+def _syscall5(number: int, a: int, b: int, c: int, d: int, e: int) -> int:
+    """statx: the number, a descriptor, a path, flags, a mask and the buffer."""
+    return int(_abi__syscall5(i32(number), i32(a), c_word(b), i32(c), i32(d), c_word(e)))
 
 
 class Arch:
@@ -91,11 +135,15 @@ _ARCH = Arch()
 
 
 def arch() -> str:
-    """"aarch64", "x86_64" or "armv7l"."""
+    """The CPU this process runs as: "aarch64", "x86_64" or "armv7l". A 32-bit
+    ARM process on a 64-bit kernel may be told the kernel's name."""
     if _ARCH.name == "":
         block = mem.alloc(65 * 6)
         _uname(block)
-        _ARCH.name = c_text_at(block + 65 * 4, 64)
+        name = c_text_at(block + 65 * 4, 64)
+        if pointer_bytes() == 4 and (name == "aarch64" or name.startswith("armv8")):
+            name = "armv7l"
+        _ARCH.name = name
         mem.free(block)
     return _ARCH.name
 

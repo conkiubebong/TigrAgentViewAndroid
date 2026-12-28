@@ -2,21 +2,31 @@
 
 import mem
 from app.core.protocol.wire import text_bytes
+from app.platform.linux.cword import c_word, from_word
 
 
 @extern("C", dll="libc.so", name="memcpy")
-def _memcpy(to: int, source: int, size: usize) -> int:
+def _abi__memcpy(to: usize, source: usize, size: usize) -> usize:
     pass
+
+def _memcpy(to: int, source: int, size: usize) -> int:
+    return from_word(_abi__memcpy(c_word(to), c_word(source), size))
 
 
 @extern("C", dll="libc.so", name="memmove")
-def _memmove(to: int, source: int, size: usize) -> int:
+def _abi__memmove(to: usize, source: usize, size: usize) -> usize:
     pass
+
+def _memmove(to: int, source: int, size: usize) -> int:
+    return from_word(_abi__memmove(c_word(to), c_word(source), size))
 
 
 @extern("C", dll="libc.so", name="memcmp")
-def _memcmp(a: int, b: int, size: usize) -> i32:
+def _abi__memcmp(a: usize, b: usize, size: usize) -> i32:
     pass
+
+def _memcmp(a: int, b: int, size: usize) -> i32:
+    return _abi__memcmp(c_word(a), c_word(b), size)
 
 
 def equal(a: int, b: int, size: int) -> bool:

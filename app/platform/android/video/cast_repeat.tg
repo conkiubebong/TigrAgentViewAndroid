@@ -8,6 +8,7 @@ surface once plus `REPEATS` times to sharpen it."""
 import mem
 from android.cmem import c_text
 from app.platform.android.base.platform_jni import JNI
+from app.platform.linux.cword import c_word, from_word, read_pointer, write_pointer
 
 REPEATS = 3
 _REPEAT_US = 100000
@@ -29,44 +30,80 @@ void main() { gl_FragColor = texture2D(s, v); }
 """
 
 
-@extern("C", dll="libdl.so")
+@extern("C", dll="libdl.so", name="dlopen")
+def _abi_dlopen(name: usize, mode: i32) -> usize:
+    pass
+
 def dlopen(name: int, mode: i32) -> int:
+    return from_word(_abi_dlopen(c_word(name), mode))
+
+@extern("C", dll="libdl.so", name="dlsym")
+def _abi_dlsym(handle: usize, name: usize) -> usize:
     pass
 
-@extern("C", dll="libdl.so")
 def dlsym(handle: int, name: int) -> int:
-    pass
+    return from_word(_abi_dlsym(c_word(handle), c_word(name)))
 
 @extern("C", indirect=True)
+def _abi__c0(f: int) -> usize:
+    pass
+
 def _c0(f: int) -> int:
-    pass
+    return from_word(_abi__c0(f))
 
 @extern("C", indirect=True)
+def _abi__c1(f: int, a: usize) -> usize:
+    pass
+
 def _c1(f: int, a: int) -> int:
-    pass
+    return from_word(_abi__c1(f, c_word(a)))
 
 @extern("C", indirect=True)
+def _abi__c2(f: int, a: usize, b: usize) -> usize:
+    pass
+
 def _c2(f: int, a: int, b: int) -> int:
-    pass
+    return from_word(_abi__c2(f, c_word(a), c_word(b)))
 
 @extern("C", indirect=True)
+def _abi__c3(f: int, a: usize, b: usize, c: usize) -> usize:
+    pass
+
 def _c3(f: int, a: int, b: int, c: int) -> int:
-    pass
+    return from_word(_abi__c3(f, c_word(a), c_word(b), c_word(c)))
 
 @extern("C", indirect=True)
+def _abi__c4(f: int, a: usize, b: usize, c: usize, d: usize) -> usize:
+    pass
+
 def _c4(f: int, a: int, b: int, c: int, d: int) -> int:
-    pass
+    return from_word(_abi__c4(f, c_word(a), c_word(b), c_word(c), c_word(d)))
 
 @extern("C", indirect=True)
+def _abi__c5(f: int, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize:
+    pass
+
 def _c5(f: int, a: int, b: int, c: int, d: int, e: int) -> int:
-    pass
+    return from_word(_abi__c5(f, c_word(a), c_word(b), c_word(c), c_word(d), c_word(e)))
 
 @extern("C", indirect=True)
+def _abi__c6(f: int, a: usize, b: usize, c: usize, d: usize, e: usize, g: usize) -> usize:
+    pass
+
 def _c6(f: int, a: int, b: int, c: int, d: int, e: int, g: int) -> int:
-    pass
+    return from_word(_abi__c6(f, c_word(a), c_word(b), c_word(c), c_word(d), c_word(e), c_word(g)))
 
 @extern("C", indirect=True)
+def _abi__float_region(f: int, env: usize, array: usize, start: usize, count: usize, out: usize) -> usize:
+    pass
+
 def _float_region(f: int, env: int, array: int, start: int, count: int, out: int) -> int:
+    return from_word(_abi__float_region(f, c_word(env), c_word(array), c_word(start), c_word(count), c_word(out)))
+
+
+# EGLnsecsANDROID is 64 bits on every ABI.
+@extern("C", indirect=True)
+def _presentation(f: int, display: usize, surface: usize, time: i64) -> i32:
     pass
 
 
@@ -117,7 +154,7 @@ def _shader(kind: int, source: str) -> int:
     shader = _c1(_f("glCreateShader"), kind) & 0xFFFFFFFF
     text = c_text(source)
     pointer = mem.alloc(8)
-    mem.write_u64(pointer, text)
+    write_pointer(pointer, text)
     _c4(_f("glShaderSource"), shader, 1, pointer, 0)
     _c1(_f("glCompileShader"), shader)
     status = _ints([0])
@@ -218,7 +255,7 @@ class Redraw:
         count = _ints([0])
         chosen = _c5(_f("eglChooseConfig"), self.display, wanted, config, 1, count)
         got = mem.read_u32(count)
-        self.config = mem.read_u64(config)
+        self.config = read_pointer(config)
         mem.free(wanted)
         mem.free(config)
         mem.free(count)
@@ -315,7 +352,7 @@ class Redraw:
         _c4(_f("glUniformMatrix4fv"), self.matrix_slot, 1, 0, self.matrix)
         _c3(_f("glDrawArrays"), 5, 0, 4)                          # triangle strip
         self.sent_ns = max(self.sent_ns + 1000, now_ns)
-        _c3(_f("eglPresentationTimeANDROID"), self.display, self.target, self.sent_ns)
+        _presentation(_f("eglPresentationTimeANDROID"), c_word(self.display), c_word(self.target), i64(self.sent_ns))
         if (_c2(_f("eglSwapBuffers"), self.display, self.target) & 1) == 0:
             raise RuntimeError("eglSwapBuffers")
 

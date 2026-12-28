@@ -10,6 +10,7 @@ from app.core.auto.selector import FILTER_REQUIRED, layout_options, parse_filter
 from app.platform.android.base.platform_jni import JNI, Blob
 from app.platform.android.device.display import display_size
 from app.platform.android.device.layout import AUTOMATION, _header
+from app.platform.linux.cword import c_word, from_word
 
 _NODE = "android/view/accessibility/AccessibilityNodeInfo"
 _RECT = "android/graphics/Rect"
@@ -19,20 +20,32 @@ _GETTERS = ["getClassName", "getPackageName", "getViewIdResourceName", "getText"
 
 
 @extern("C", indirect=True)
+def _abi__call2(f: int, env: usize, a: usize) -> usize:
+    pass
+
 def _call2(f: int, env: int, a: int) -> int:
-    pass
+    return from_word(_abi__call2(f, c_word(env), c_word(a)))
 
 @extern("C", indirect=True)
+def _abi__call3(f: int, env: usize, a: usize, b: usize) -> usize:
+    pass
+
 def _call3(f: int, env: int, a: int, b: int) -> int:
-    pass
+    return from_word(_abi__call3(f, c_word(env), c_word(a), c_word(b)))
 
 @extern("C", indirect=True)
+def _abi__call4(f: int, env: usize, a: usize, b: usize, c: usize) -> usize:
+    pass
+
 def _call4(f: int, env: int, a: int, b: int, c: int) -> int:
-    pass
+    return from_word(_abi__call4(f, c_word(env), c_word(a), c_word(b), c_word(c)))
 
 @extern("C", indirect=True)
-def _call5(f: int, env: int, a: int, b: int, c: int, d: int) -> int:
+def _abi__call5(f: int, env: usize, a: usize, b: usize, c: usize, d: usize) -> usize:
     pass
+
+def _call5(f: int, env: int, a: int, b: int, c: int, d: int) -> int:
+    return from_word(_abi__call5(f, c_word(env), c_word(a), c_word(b), c_word(c), c_word(d)))
 
 
 class FastDump:

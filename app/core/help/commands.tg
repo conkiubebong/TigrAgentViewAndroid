@@ -6,7 +6,7 @@ _RUN = "adb shell CLASSPATH=/data/local/tmp/daomai.apk app_process / com.daomai.
 def commands() -> list[tuple[str, str, str]]:
     return [
         ("Đẩy APK sang máy",
-         "Bắt buộc chạy trước. APK chỉ chạy trên máy arm64. Factory reset xoá /data/local/tmp nên phải đẩy lại sau mỗi lần reset.",
+         "Bắt buộc chạy trước. APK chạy trên máy arm64; bản có lib/armeabi-v7a chạy cả trên máy ARM 32-bit. Factory reset xoá /data/local/tmp nên phải đẩy lại sau mỗi lần reset.",
          "adb push daomai_arm64.apk /data/local/tmp/daomai.apk"),
         ("Đẩy ảnh mẫu",
          "Ảnh PNG dùng cho tìm ảnh, gọi lại bằng @tên.",

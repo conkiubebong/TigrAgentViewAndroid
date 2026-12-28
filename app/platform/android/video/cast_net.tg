@@ -2,6 +2,7 @@
 
 import mem
 from app.platform.android.base.unix_socket import _address, close, socket
+from app.platform.linux.cword import c_word, from_word
 
 _NOSIGNAL_DONTWAIT = 16384 | 64
 _EAGAIN = 11
@@ -9,24 +10,39 @@ _EINTR = 4
 
 
 @extern("C", dll="libc.so", name="connect")
-def _connect(fd: i32, address: int, size: u32) -> i32:
+def _abi__connect(fd: i32, address: usize, size: u32) -> i32:
     pass
+
+def _connect(fd: i32, address: int, size: u32) -> i32:
+    return _abi__connect(fd, c_word(address), size)
 
 @extern("C", dll="libc.so", name="send")
-def _send(fd: i32, buf: int, size: usize, flags: i32) -> isize:
+def _abi__send(fd: i32, buf: usize, size: usize, flags: i32) -> isize:
     pass
+
+def _send(fd: i32, buf: int, size: usize, flags: i32) -> isize:
+    return _abi__send(fd, c_word(buf), size, flags)
 
 @extern("C", dll="libc.so", name="recv")
-def _recv(fd: i32, buf: int, size: usize, flags: i32) -> isize:
+def _abi__recv(fd: i32, buf: usize, size: usize, flags: i32) -> isize:
     pass
 
-@extern("C", dll="libc.so")
-def __errno() -> int:
+def _recv(fd: i32, buf: int, size: usize, flags: i32) -> isize:
+    return _abi__recv(fd, c_word(buf), size, flags)
+
+@extern("C", dll="libc.so", name="__errno")
+def _abi___errno() -> usize:
     pass
+
+def __errno() -> int:
+    return from_word(_abi___errno())
 
 @extern("C", dll="libc.so", name="write")
-def _write(fd: i32, buf: int, size: usize) -> isize:
+def _abi__write(fd: i32, buf: usize, size: usize) -> isize:
     pass
+
+def _write(fd: i32, buf: int, size: usize) -> isize:
+    return _abi__write(fd, c_word(buf), size)
 
 
 def connect_abstract(name: str) -> int:
@@ -154,8 +170,11 @@ class Outbox:
 
 
 @extern("C", dll="libc.so", name="poll")
-def _poll(entries: int, count: u64, timeout: i32) -> i32:
+def _abi__poll(entries: usize, count: usize, timeout: i32) -> i32:
     pass
+
+def _poll(entries: int, count: usize, timeout: i32) -> i32:
+    return _abi__poll(c_word(entries), count, timeout)
 
 
 class Waiter:
@@ -173,7 +192,7 @@ class Waiter:
         if write_fd >= 0:
             self._entry(count, write_fd, 4)         # POLLOUT
             count += 1
-        _poll(self.entries, u64(count), i32(timeout_ms))
+        _poll(self.entries, usize(count), i32(timeout_ms))
 
     def _entry(self, at: int, fd: int, events: int) -> None:
         mem.write_u32(self.entries + at * 8, fd)

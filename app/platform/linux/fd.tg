@@ -1,11 +1,15 @@
 """Descriptors: errno, closing and blocking modes."""
 
 import mem
+from app.platform.linux.cword import c_word, from_word
 
 
-@extern("C", dll="libc.so")
-def __errno() -> int:
+@extern("C", dll="libc.so", name="__errno")
+def _abi___errno() -> usize:
     pass
+
+def __errno() -> int:
+    return from_word(_abi___errno())
 
 
 @extern("C", dll="libc.so", name="close")
@@ -14,8 +18,11 @@ def _close(fd: i32) -> i32:
 
 
 @extern("C", dll="libc.so", name="fcntl")
-def _fcntl(fd: i32, command: i32, argument: int) -> i32:
+def _abi__fcntl(fd: i32, command: i32, argument: usize) -> i32:
     pass
+
+def _fcntl(fd: i32, command: i32, argument: int) -> i32:
+    return _abi__fcntl(fd, command, c_word(argument))
 
 
 EAGAIN = 11

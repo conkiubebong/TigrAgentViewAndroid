@@ -2,19 +2,29 @@
 
 import mem
 from android.cmem import c_text
+from app.platform.linux.cword import c_word, from_word
 
 
-@extern("C", dll="libc.so")
+@extern("C", dll="libc.so", name="popen")
+def _abi_popen(command: usize, mode: usize) -> usize:
+    pass
+
 def popen(command: int, mode: int) -> int:
+    return from_word(_abi_popen(c_word(command), c_word(mode)))
+
+@extern("C", dll="libc.so", name="fread")
+def _abi_fread(buffer: usize, size: usize, count: usize, stream: usize) -> usize:
     pass
 
-@extern("C", dll="libc.so")
 def fread(buffer: int, size: usize, count: usize, stream: int) -> usize:
+    return _abi_fread(c_word(buffer), size, count, c_word(stream))
+
+@extern("C", dll="libc.so", name="pclose")
+def _abi_pclose(stream: usize) -> i32:
     pass
 
-@extern("C", dll="libc.so")
 def pclose(stream: int) -> i32:
-    pass
+    return _abi_pclose(c_word(stream))
 
 
 def run_shell(command: str) -> tuple[int, str]:

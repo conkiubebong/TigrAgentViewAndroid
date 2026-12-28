@@ -6,6 +6,7 @@ import mem
 import sys
 from app.platform.linux.memory import Buf, copy
 from app.platform.linux.sockets import Poll, receive, send, tcp_connect
+from app.platform.linux.cword import c_word
 
 
 @extern("C", dll="libc.so", name="socket")
@@ -14,18 +15,27 @@ def _socket(domain: i32, kind: i32, protocol: i32) -> i32:
 
 
 @extern("C", dll="libc.so", name="bind")
-def _bind(fd: i32, address: int, size: u32) -> i32:
+def _abi__bind(fd: i32, address: usize, size: u32) -> i32:
     pass
+
+def _bind(fd: i32, address: int, size: u32) -> i32:
+    return _abi__bind(fd, c_word(address), size)
 
 
 @extern("C", dll="libc.so", name="sendto")
-def _sendto(fd: i32, buf: int, size: usize, flags: i32, address: int, length: u32) -> isize:
+def _abi__sendto(fd: i32, buf: usize, size: usize, flags: i32, address: usize, length: u32) -> isize:
     pass
+
+def _sendto(fd: i32, buf: int, size: usize, flags: i32, address: int, length: u32) -> isize:
+    return _abi__sendto(fd, c_word(buf), size, flags, c_word(address), length)
 
 
 @extern("C", dll="libc.so", name="recvfrom")
-def _recvfrom(fd: i32, buf: int, size: usize, flags: i32, address: int, length: int) -> isize:
+def _abi__recvfrom(fd: i32, buf: usize, size: usize, flags: i32, address: usize, length: usize) -> isize:
     pass
+
+def _recvfrom(fd: i32, buf: int, size: usize, flags: i32, address: int, length: int) -> isize:
+    return _abi__recvfrom(fd, c_word(buf), size, flags, c_word(address), c_word(length))
 
 
 def main() -> None:

@@ -4,11 +4,15 @@ import mem
 from app.platform.linux.fd import close, close_on_exec, EAGAIN, EINTR, errno, set_nonblocking
 from app.platform.linux.files import open_path, open_read, read_file
 from app.platform.linux.memory import c_string, text_of_bytes
+from app.platform.linux.cword import c_word, from_word, pointer_bytes, read_pointer, write_pointer
 
 
 @extern("C", dll="libc.so", name="read")
-def _read(fd: i32, buf: int, size: usize) -> isize:
+def _abi__read(fd: i32, buf: usize, size: usize) -> isize:
     pass
+
+def _read(fd: i32, buf: int, size: usize) -> isize:
+    return _abi__read(fd, c_word(buf), size)
 
 
 @extern("C", dll="libc.so", name="clock_gettime")
@@ -22,8 +26,11 @@ def _fork() -> i32:
 
 
 @extern("C", dll="libc.so", name="execve")
-def _execve(path: int, argv: int, envp: int) -> i32:
+def _abi__execve(path: usize, argv: usize, envp: usize) -> i32:
     pass
+
+def _execve(path: int, argv: int, envp: int) -> i32:
+    return _abi__execve(c_word(path), c_word(argv), c_word(envp))
 
 
 @extern("C", dll="libc.so", name="_exit")
@@ -32,8 +39,11 @@ def _exit_now(status: i32) -> None:
 
 
 @extern("C", dll="libc.so", name="pipe")
-def _pipe(fds: int) -> i32:
+def _abi__pipe(fds: usize) -> i32:
     pass
+
+def _pipe(fds: int) -> i32:
+    return _abi__pipe(c_word(fds))
 
 
 @extern("C", dll="libc.so", name="dup2")
@@ -52,13 +62,19 @@ def _kill(pid: i32, signal: i32) -> i32:
 
 
 @extern("C", dll="libc.so", name="waitpid")
-def _waitpid(pid: i32, status: int, options: i32) -> i32:
+def _abi__waitpid(pid: i32, status: usize, options: i32) -> i32:
     pass
+
+def _waitpid(pid: i32, status: int, options: i32) -> i32:
+    return _abi__waitpid(pid, c_word(status), options)
 
 
 @extern("C", dll="libc.so", name="signal")
-def _signal(number: i32, handler: int) -> int:
+def _abi__signal(number: i32, handler: usize) -> usize:
     pass
+
+def _signal(number: i32, handler: int) -> int:
+    return from_word(_abi__signal(number, c_word(handler)))
 
 
 class Child:
@@ -115,16 +131,17 @@ class Child:
 
 
 def _pointers(items: list[str]) -> int:
-    table = mem.alloc((len(items) + 1) * 8)
+    word = pointer_bytes()
+    table = mem.alloc((len(items) + 1) * word)
     for i in range(len(items)):
-        mem.write_u64(table + i * 8, c_string(items[i]))
-    mem.write_u64(table + len(items) * 8, 0)
+        write_pointer(table + i * word, c_string(items[i]))
+    write_pointer(table + len(items) * word, 0)
     return table
 
 
 def _free_pointers(table: int, count: int) -> None:
     for i in range(count):
-        mem.free(mem.read_u64(table + i * 8))
+        mem.free(read_pointer(table + i * pointer_bytes()))
     mem.free(table)
 
 
@@ -229,10 +246,15 @@ def read_pipe(fd: int, address: int, size: int) -> int:
 
 
 def _clock(which: int) -> int:
-    block: list[int] = [0, 0]
+    # struct timespec is two C longs. The second word starts at -1, which no
+    # nanosecond count is: it stays so when both longs fit the first.
+    block: list[int] = [0, -1]
     _clock_gettime(i32(which), block)
     seconds = block[0]
     nanos = block[1]
+    if nanos == -1:
+        nanos = seconds >> 32
+        seconds &= 4294967295
     return seconds * 1000000 + nanos // 1000
 
 

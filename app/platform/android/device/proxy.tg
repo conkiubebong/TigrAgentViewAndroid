@@ -6,22 +6,32 @@ import time
 from app.platform.android.base.shell import run_shell
 from app.platform.android.base.unix_socket import close, recv, socket, write_all
 from app.core.auto.json import quote
+from app.platform.linux.cword import c_word
 
 _PORT = 5
 _API = "/api/public/self/"
 
 
 @extern("C", dll="libc.so", name="connect")
+def _abi__connect(fd: i32, address: usize, size: u32) -> i32:
+    pass
+
 def _connect(fd: i32, address: int, size: u32) -> i32:
+    return _abi__connect(fd, c_word(address), size)
+
+@extern("C", dll="libc.so", name="setsockopt")
+def _abi_setsockopt(fd: i32, level: i32, name: i32, value: usize, size: u32) -> i32:
     pass
 
-@extern("C", dll="libc.so")
 def setsockopt(fd: i32, level: i32, name: i32, value: int, size: u32) -> i32:
+    return _abi_setsockopt(fd, level, name, c_word(value), size)
+
+@extern("C", dll="libc.so", name="inet_pton")
+def _abi_inet_pton(family: i32, text: usize, out: usize) -> i32:
     pass
 
-@extern("C", dll="libc.so")
 def inet_pton(family: i32, text: int, out: int) -> i32:
-    pass
+    return _abi_inet_pton(family, c_word(text), c_word(out))
 
 
 def _after(line: str, key: str) -> str:

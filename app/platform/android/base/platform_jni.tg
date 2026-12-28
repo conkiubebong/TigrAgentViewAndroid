@@ -4,19 +4,29 @@ from app.core.auto.pieces import pieces
 import mem
 from android.cmem import c_text
 from android.jni import Jni
+from app.platform.linux.cword import c_word, from_word, pointer_bytes, write_pointer
 
 
 @extern("C", indirect=True)
+def _abi__call2(f: int, env: usize, a: usize) -> usize:
+    pass
+
 def _call2(f: int, env: int, a: int) -> int:
-    pass
+    return from_word(_abi__call2(f, c_word(env), c_word(a)))
 
 @extern("C", indirect=True)
+def _abi__call3(f: int, env: usize, a: usize, b: usize) -> usize:
+    pass
+
 def _call3(f: int, env: int, a: int, b: int) -> int:
-    pass
+    return from_word(_abi__call3(f, c_word(env), c_word(a), c_word(b)))
 
 @extern("C", indirect=True)
-def _register(f: int, env: int, cls: int, methods: int, count: int) -> i32:
+def _abi__register(f: int, env: usize, cls: usize, methods: usize, count: usize) -> i32:
     pass
+
+def _register(f: int, env: int, cls: int, methods: int, count: int) -> i32:
+    return _abi__register(f, c_word(env), c_word(cls), c_word(methods), c_word(count))
 
 
 JNI = Jni()
@@ -39,8 +49,11 @@ class Blob:
 
 
 @extern("C", indirect=True)
-def _byte_region(f: int, env: int, array: int, start: int, count: int, out: int) -> int:
+def _abi__byte_region(f: int, env: usize, array: usize, start: usize, count: usize, out: usize) -> usize:
     pass
+
+def _byte_region(f: int, env: int, array: int, start: int, count: int, out: int) -> int:
+    return from_word(_abi__byte_region(f, c_word(env), c_word(array), c_word(start), c_word(count), c_word(out)))
 
 
 def bytes_of(jni: Jni, array: int) -> Blob:
@@ -110,14 +123,15 @@ def strings(jni: Jni, array: int) -> list[str]:
 
 def register(jni: Jni, class_name: str, names: list[str], signatures: list[str], functions: list[int]) -> None:
     """RegisterNatives. The name and signature strings stay allocated: ART keeps them."""
-    table = mem.alloc(len(names) * 24)
+    word = pointer_bytes()
+    table = mem.alloc(len(names) * 3 * word)
     for i in range(len(names)):
         name = names[i]
         signature = signatures[i]
         function = functions[i]
-        mem.write_u64(table + i * 24, c_text(name))
-        mem.write_u64(table + i * 24 + 8, c_text(signature))
-        mem.write_u64(table + i * 24 + 16, function)
+        write_pointer(table + i * 3 * word, c_text(name))
+        write_pointer(table + (i * 3 + 1) * word, c_text(signature))
+        write_pointer(table + (i * 3 + 2) * word, function)
     cls = jni.cls(class_name)
     if int(_register(jni.fn(215), jni.env, cls, table, len(names))) != 0:
         raise RuntimeError("RegisterNatives " + class_name)

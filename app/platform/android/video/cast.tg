@@ -18,13 +18,17 @@ from app.platform.android.base.platform_jni import JNI, text_of
 from app.core.video.scr_options import VERSION, Options, parse_options
 from app.core.video.scr_protocol import Incoming, next_message
 from app.platform.android.base.unix_socket import accept_client, close, listen_abstract, peer_uid, wait_readable, write_all
+from app.platform.linux.cword import c_word, from_word
 
 _HANDSHAKE_MS = 15000
 
 
-@extern("C", dll="libc.so")
-def getenv(name: int) -> int:
+@extern("C", dll="libc.so", name="getenv")
+def _abi_getenv(name: usize) -> usize:
     pass
+
+def getenv(name: int) -> int:
+    return from_word(_abi_getenv(c_word(name)))
 
 @extern("C", dll="libc.so", name="getuid")
 def _getuid() -> u32:

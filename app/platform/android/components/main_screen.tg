@@ -7,6 +7,7 @@ from app.core.help.commands import commands
 from app.platform.android.base.platform_jni import JNI, java_string, register, text_of
 from app.platform.android.components.install_job import JOB, RESULT_ACTION
 from app.platform.android.components.widgets import CENTER, CENTER_HORIZONTAL, CENTER_VERTICAL, CONTEXT, END, GONE, MATCH, PACKAGE, Screen, TEXT_VIEW, VIEW, VISIBLE, WRAP, color, toast
+from app.platform.linux.cword import c_word, from_word
 
 _ACTIVITY = "android/app/Activity"
 _INTENT = "android/content/Intent"
@@ -223,50 +224,50 @@ def _install_result(activity: int, intent: int) -> None:
 # ── callbacks ────────────────────────────────────────────────────────────────
 
 @callback("C")
-def _created(env: int, this: int, state: int) -> None:
-    JNI.env = env
+def _created(env: usize, this: usize, state: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        JNI.call_super(this, _ACTIVITY, "onCreate", "(Landroid/os/Bundle;)V", [state])
-        _build(this)
-        JOB.attach(this)
-        _install_result(this, JNI.call(this, _ACTIVITY, "getIntent", "()Landroid/content/Intent;", []))
+        JNI.call_super(from_word(this), _ACTIVITY, "onCreate", "(Landroid/os/Bundle;)V", [from_word(state)])
+        _build(from_word(this))
+        JOB.attach(from_word(this))
+        _install_result(from_word(this), JNI.call(from_word(this), _ACTIVITY, "getIntent", "()Landroid/content/Intent;", []))
     except Exception as error:
         log_error("activity: " + str(error))
 
 
 @callback("C")
-def _new_intent(env: int, this: int, intent: int) -> None:
-    JNI.env = env
+def _new_intent(env: usize, this: usize, intent: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        JNI.call_super(this, _ACTIVITY, "onNewIntent", "(Landroid/content/Intent;)V", [intent])
-        JNI.call_void(this, _ACTIVITY, "setIntent", "(Landroid/content/Intent;)V", [intent])
-        _install_result(this, intent)
+        JNI.call_super(from_word(this), _ACTIVITY, "onNewIntent", "(Landroid/content/Intent;)V", [from_word(intent)])
+        JNI.call_void(from_word(this), _ACTIVITY, "setIntent", "(Landroid/content/Intent;)V", [from_word(intent)])
+        _install_result(from_word(this), from_word(intent))
     except Exception as error:
         log_error("new intent: " + str(error))
 
 
 @callback("C")
-def _resumed(env: int, this: int) -> None:
-    JNI.env = env
+def _resumed(env: usize, this: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        JNI.call_super(this, _ACTIVITY, "onResume", "()V", [])
+        JNI.call_super(from_word(this), _ACTIVITY, "onResume", "()V", [])
         JOB.resume()
     except Exception as error:
         log_error("resume: " + str(error))
 
 
 @callback("C")
-def _picked(env: int, this: int, request: i32, result: i32, data: int) -> None:
-    JNI.env = env
+def _picked(env: usize, this: usize, request: i32, result: i32, data: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        JNI.call_super(this, _ACTIVITY, "onActivityResult", "(IILandroid/content/Intent;)V", [int(request), int(result), data])
-        if int(request) != _PICK or int(result) != -1 or data == 0:
+        JNI.call_super(from_word(this), _ACTIVITY, "onActivityResult", "(IILandroid/content/Intent;)V", [int(request), int(result), from_word(data)])
+        if int(request) != _PICK or int(result) != -1 or from_word(data) == 0:
             return
-        uri = JNI.call(data, _INTENT, "getData", "()Landroid/net/Uri;", [])
+        uri = JNI.call(from_word(data), _INTENT, "getData", "()Landroid/net/Uri;", [])
         if uri == 0:
             return
         try:
-            JOB.start(uri, _display_name(this, uri))
+            JOB.start(uri, _display_name(from_word(this), uri))
         except RuntimeError as error:
             JOB.fail(str(error))
     except Exception as error:
@@ -274,10 +275,10 @@ def _picked(env: int, this: int, request: i32, result: i32, data: int) -> None:
 
 
 @callback("C")
-def _clicked(env: int, this: int, view: int) -> None:
-    JNI.env = env
+def _clicked(env: usize, this: usize, view: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        id = JNI.get_int(this, PACKAGE + "Click", "id")
+        id = JNI.get_int(from_word(this), PACKAGE + "Click", "id")
         if id == _OPEN_PACKAGE:
             _choose_package()
         elif id >= _COPY:
@@ -289,8 +290,8 @@ def _clicked(env: int, this: int, view: int) -> None:
 
 
 @callback("C")
-def _install_step(env: int, this: int) -> None:
-    JNI.env = env
+def _install_step(env: usize, this: usize) -> None:
+    JNI.env = from_word(env)
     try:
         JOB.slice()
     except Exception as error:

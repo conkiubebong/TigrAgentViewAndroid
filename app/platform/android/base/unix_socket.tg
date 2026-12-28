@@ -1,6 +1,7 @@
 """Abstract-namespace Unix sockets (bionic)."""
 
 import mem
+from app.platform.linux.cword import c_word
 
 _AF_UNIX = 1
 _STREAM_CLOEXEC = 1 | 524288
@@ -13,37 +14,58 @@ _MSG_NOSIGNAL = 16384
 def socket(domain: i32, kind: i32, protocol: i32) -> i32:
     pass
 
-@extern("C", dll="libc.so")
-def bind(fd: i32, address: int, size: u32) -> i32:
+@extern("C", dll="libc.so", name="bind")
+def _abi_bind(fd: i32, address: usize, size: u32) -> i32:
     pass
+
+def bind(fd: i32, address: int, size: u32) -> i32:
+    return _abi_bind(fd, c_word(address), size)
 
 @extern("C", dll="libc.so", name="listen")
 def _listen(fd: i32, backlog: i32) -> i32:
     pass
 
-@extern("C", dll="libc.so")
-def accept(fd: i32, address: int, size: int) -> i32:
+@extern("C", dll="libc.so", name="accept")
+def _abi_accept(fd: i32, address: usize, size: usize) -> i32:
     pass
+
+def accept(fd: i32, address: int, size: int) -> i32:
+    return _abi_accept(fd, c_word(address), c_word(size))
 
 @extern("C", dll="libc.so", name="connect")
+def _abi__connect(fd: i32, address: usize, size: u32) -> i32:
+    pass
+
 def _connect(fd: i32, address: int, size: u32) -> i32:
+    return _abi__connect(fd, c_word(address), size)
+
+@extern("C", dll="libc.so", name="getsockopt")
+def _abi_getsockopt(fd: i32, level: i32, name: i32, value: usize, size: usize) -> i32:
     pass
 
-@extern("C", dll="libc.so")
 def getsockopt(fd: i32, level: i32, name: i32, value: int, size: int) -> i32:
+    return _abi_getsockopt(fd, level, name, c_word(value), c_word(size))
+
+@extern("C", dll="libc.so", name="recv")
+def _abi_recv(fd: i32, buf: usize, size: usize, flags: i32) -> isize:
     pass
 
-@extern("C", dll="libc.so")
 def recv(fd: i32, buf: int, size: usize, flags: i32) -> isize:
+    return _abi_recv(fd, c_word(buf), size, flags)
+
+@extern("C", dll="libc.so", name="send")
+def _abi_send(fd: i32, buf: usize, size: usize, flags: i32) -> isize:
     pass
 
-@extern("C", dll="libc.so")
 def send(fd: i32, buf: int, size: usize, flags: i32) -> isize:
-    pass
+    return _abi_send(fd, c_word(buf), size, flags)
 
 @extern("C", dll="libc.so", name="write")
-def _write(fd: i32, buf: int, size: usize) -> isize:
+def _abi__write(fd: i32, buf: usize, size: usize) -> isize:
     pass
+
+def _write(fd: i32, buf: int, size: usize) -> isize:
+    return _abi__write(fd, c_word(buf), size)
 
 @extern("C", dll="libc.so", name="close")
 def _close(fd: i32) -> i32:
@@ -136,9 +158,12 @@ def write_line(fd: int, text: str) -> bool:
     mem.free(block)
     return ok
 
-@extern("C", dll="libc.so")
-def poll(entries: int, count: u64, timeout: i32) -> i32:
+@extern("C", dll="libc.so", name="poll")
+def _abi_poll(entries: usize, count: usize, timeout: i32) -> i32:
     pass
+
+def poll(entries: int, count: usize, timeout: i32) -> i32:
+    return _abi_poll(c_word(entries), count, timeout)
 
 
 def wait_readable(fd: int, timeout_ms: int) -> bool:
@@ -146,7 +171,7 @@ def wait_readable(fd: int, timeout_ms: int) -> bool:
     entry = mem.alloc(8)
     mem.write_u32(entry, fd)
     mem.write_u32(entry + 4, 1)          # POLLIN, no events returned yet
-    result = int(poll(entry, u64(1), i32(timeout_ms)))
+    result = int(poll(entry, usize(1), i32(timeout_ms)))
     mem.free(entry)
     return result != 0
 

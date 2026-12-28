@@ -4,6 +4,7 @@ from android.jni import Jni, jfloat
 from android.log import log_error
 from app.platform.android.base.platform_jni import JNI, java_string, register, text_of
 from app.platform.android.components.main_screen import register_main_screen
+from app.platform.linux.cword import c_word, from_word
 
 _PACKAGE = "com/daomai/agent/"
 _CONTEXT = "android/content/Context"
@@ -272,85 +273,85 @@ def _keyboard_started(service: int) -> None:
 # ── callbacks ────────────────────────────────────────────────────────────────
 
 @callback("C")
-def _flash_activity(env: int, this: int, state: int) -> None:
-    JNI.env = env
+def _flash_activity(env: usize, this: usize, state: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        JNI.call_super(this, _ACTIVITY, "onCreate", "(Landroid/os/Bundle;)V", [state])
-        intent = JNI.call(this, _ACTIVITY, "getIntent", "()Landroid/content/Intent;", [])
+        JNI.call_super(from_word(this), _ACTIVITY, "onCreate", "(Landroid/os/Bundle;)V", [from_word(state)])
+        intent = JNI.call(from_word(this), _ACTIVITY, "getIntent", "()Landroid/content/Intent;", [])
         if intent != 0:
-            result = _torch_request(this, intent)
+            result = _torch_request(from_word(this), intent)
             if result != "ok":
                 log_error("flash: " + result)
-        JNI.call_void(this, _ACTIVITY, "finish", "()V", [])
+        JNI.call_void(from_word(this), _ACTIVITY, "finish", "()V", [])
     except Exception as error:
         log_error("flash: " + str(error))
 
 
 @callback("C")
-def _flash_receiver(env: int, this: int, context: int, intent: int) -> None:
-    JNI.env = env
+def _flash_receiver(env: usize, this: usize, context: usize, intent: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        result = _torch_request(context, intent)
+        result = _torch_request(from_word(context), from_word(intent))
         receiver = "android/content/BroadcastReceiver"
-        JNI.call_void(this, receiver, "setResultCode", "(I)V", [1 if result == "ok" else 2])
-        JNI.call_void(this, receiver, "setResultData", "(Ljava/lang/String;)V", [java_string(JNI, result)])
+        JNI.call_void(from_word(this), receiver, "setResultCode", "(I)V", [1 if result == "ok" else 2])
+        JNI.call_void(from_word(this), receiver, "setResultData", "(Ljava/lang/String;)V", [java_string(JNI, result)])
     except Exception as error:
         log_error("flash: " + str(error))
 
 
 @callback("C")
-def _wallpaper_receiver(env: int, this: int, context: int, intent: int) -> None:
-    JNI.env = env
+def _wallpaper_receiver(env: usize, this: usize, context: usize, intent: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        _set_wallpaper(context, text_of(JNI, _extra(intent, "label")))
+        _set_wallpaper(from_word(context), text_of(JNI, _extra(from_word(intent), "label")))
     except Exception as error:
         log_error("wallpaper: " + str(error))
 
 
 @callback("C")
-def _sink_receiver(env: int, this: int, context: int, intent: int) -> None:
+def _sink_receiver(env: usize, this: usize, context: usize, intent: usize) -> None:
     pass
 
 
 @callback("C")
-def _ime_receiver(env: int, this: int, context: int, intent: int) -> None:
-    JNI.env = env
+def _ime_receiver(env: usize, this: usize, context: usize, intent: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        _ime_message(context, intent)
+        _ime_message(from_word(context), from_word(intent))
     except Exception as error:
         log_error("keyboard message: " + str(error))
 
 
 @callback("C")
-def _ime_create(env: int, this: int) -> None:
-    JNI.env = env
+def _ime_create(env: usize, this: usize) -> None:
+    JNI.env = from_word(env)
     try:
-        _keyboard_started(this)
+        _keyboard_started(from_word(this))
     except Exception as error:
         log_error("keyboard: " + str(error))
 
 
 @callback("C")
-def _ime_view(env: int, this: int) -> int:
-    JNI.env = env
+def _ime_view(env: usize, this: usize) -> int:
+    JNI.env = from_word(env)
     try:
-        return _keyboard_view(this)
+        return _keyboard_view(from_word(this))
     except Exception as error:
         log_error("keyboard view: " + str(error))
         return 0
 
 
 @callback("C")
-def _ime_destroy(env: int, this: int) -> None:
-    JNI.env = env
+def _ime_destroy(env: usize, this: usize) -> None:
+    JNI.env = from_word(env)
     try:
         if KEYBOARD.receiver != 0:
-            JNI.call_void(this, _CONTEXT, "unregisterReceiver", "(Landroid/content/BroadcastReceiver;)V", [KEYBOARD.receiver])
+            JNI.call_void(from_word(this), _CONTEXT, "unregisterReceiver", "(Landroid/content/BroadcastReceiver;)V", [KEYBOARD.receiver])
             JNI.drop_global(KEYBOARD.receiver)
             JNI.drop_global(KEYBOARD.service)
             KEYBOARD.receiver = 0
             KEYBOARD.service = 0
-        JNI.call_super(this, _IME, "onDestroy", "()V", [])
+        JNI.call_super(from_word(this), _IME, "onDestroy", "()V", [])
     except Exception as error:
         log_error("keyboard stop: " + str(error))
 

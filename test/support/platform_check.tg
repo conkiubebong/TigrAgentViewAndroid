@@ -4,6 +4,7 @@ and run on a test phone: tools/check_platform.ps1."""
 import mem
 import sys
 from app.platform.linux.crypto import Gcm, hex_text, hkdf_label, hmac, sha256
+from app.platform.linux.cword import pointer_bytes
 from app.platform.linux.fd import close
 from app.platform.linux.files import arch, chmod, file_info, list_dir, mkdir, random_bytes, read_text, rename, rmdir, unlink, write_file
 from app.platform.linux.memory import Buf, block_of, list_of, utf8
@@ -133,7 +134,7 @@ def check_crypto() -> None:
 
 
 def main() -> None:
-    check("arch", arch() == "aarch64")
+    check("arch", arch() == ("armv7l" if pointer_bytes() == 4 else "aarch64"))
     check_memory()
     check_files("/data/local/tmp/tigragent/check")
     check_sockets()
