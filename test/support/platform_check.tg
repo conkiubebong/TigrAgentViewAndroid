@@ -134,7 +134,7 @@ def check_crypto() -> None:
 
 
 def main() -> None:
-    check("arch", arch() == ("armv7l" if pointer_bytes() == 4 else "aarch64"))
+    check("arch", arch() in (["armv7l"] if pointer_bytes() == 4 else ["aarch64", "x86_64"]))
     check_memory()
     check_files("/data/local/tmp/tigragent/check")
     check_sockets()

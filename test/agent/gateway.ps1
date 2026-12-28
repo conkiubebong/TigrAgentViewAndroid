@@ -1,4 +1,4 @@
-﻿# The agent on a test phone against a real gateway. The gateway is the original Rust one,
+# The agent on a test phone against a real gateway. The gateway is the original Rust one,
 # built in WSL (-GatewayDir); the phone reaches it through adb reverse: TLS/TCP alone, or with
 # -Quic the full session, its datagrams carried by the UDP relay of test/support.
 param([Parameter(Mandatory)][string]$Serial, [string]$Distro = 'Debian',
@@ -8,6 +8,8 @@ $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $work = Join-Path $root 'work'
 $adb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
 $remote = '/data/local/tmp/tigragent'
+$abi = "$(& $adb -s $Serial shell getprop ro.product.cpu.abi)".Trim()
+$target = if ($abi -eq 'x86_64') { 'android-x86_64' } else { 'android-arm64' }
 $id = 'tigrtest'
 $secret = [guid]::NewGuid().ToString('N')
 $script:failed = 0
@@ -23,7 +25,7 @@ $agentPort = $QuicPort
 $relayPc = $null
 if ($Quic) {
     $paths = @('--path', $root, '--path', "$root\app\platform\linux")
-    & $Daomai build "$root\test\support\udp_relay.tg" @paths --target=android-arm64 --release -o "$work\udp_relay" | Out-Null
+    & $Daomai build "$root\test\support\udp_relay.tg" @paths --target=$target --release -o "$work\udp_relay" | Out-Null
     & $adb -s $Serial push "$work\udp_relay" "$remote/udp_relay" | Out-Null
     & $adb -s $Serial shell "chmod 755 $remote/udp_relay; pkill -f $remote/udp_relay" | Out-Null
     $inWsl = '/mnt/' + $root.Substring(0, 1).ToLower() + $root.Substring(2).Replace('\', '/')

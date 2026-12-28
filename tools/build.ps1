@@ -6,11 +6,12 @@ param([string]$Daomai = 'daomai', [string]$TigrAndroid = '',
     # install next to the real agent for device tests; class names stay the same
     [string]$TestPackage = '',
     # the CPUs the APK runs on; Android installs the one that matches the phone.
-    # Empty: every one the compiler can build.
-    [ValidateSet('arm64-v8a', 'armeabi-v7a')][string[]]$Abis = @())
+    # Empty: every ARM one the compiler can build. x86_64 (emulators) is built only
+    # when named, and needs a DaoMai newer than 0.2.53.
+    [ValidateSet('arm64-v8a', 'armeabi-v7a', 'x86_64')][string[]]$Abis = @())
 
 $ErrorActionPreference = 'Stop'
-$targets = @{ 'arm64-v8a' = 'android-arm64'; 'armeabi-v7a' = 'android-armv7' }
+$targets = @{ 'arm64-v8a' = 'android-arm64'; 'armeabi-v7a' = 'android-armv7'; 'x86_64' = 'android-x86_64' }
 $root = Split-Path $PSScriptRoot -Parent
 if ($TigrAndroid -eq '') { $TigrAndroid = Join-Path $root 'modules\tigr_android' }
 $work = Join-Path $root 'work'

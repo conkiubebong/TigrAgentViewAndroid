@@ -69,6 +69,10 @@ ARM phones; Android installs the libraries that match. ARMv7 needs a DaoMai newe
 pass `-Abis arm64-v8a,armeabi-v7a`. To try the 32-bit libraries on a 64-bit phone, install
 with `adb install --abi armeabi-v7a`, or run the daemon with `app_process32`.
 
+`x86_64` (emulators) is built only when named, and needs a DaoMai newer than 0.2.53,
+which imports from `libc.so` alone on that target:
+`.\tools\build.ps1 -Abis arm64-v8a,x86_64`.
+
 ### 3. Sign with your own key
 
 Without `-Keystore` the APK gets a debug key in `work\`. For a release:
@@ -148,8 +152,11 @@ the encoder's own repeats, which cost less there.
 
 ## Limits
 
-- ARM phones only: `arm64-v8a` and `armeabi-v7a`. 32-bit ARM was tested as a 32-bit
-  process on 64-bit phones, not on a 32-bit-only phone.
+- The released APK is for ARM phones: `arm64-v8a` and `armeabi-v7a`. 32-bit ARM was
+  tested as a 32-bit process on 64-bit phones, not on a 32-bit-only phone.
+- `x86_64` was tested on an Android 15 emulator (the APK install and launch, and the
+  gateway session over QUIC with video, input, clipboard and files), not on x86_64
+  hardware.
 - The gateway applies its screen setting (by default 1080x2340 at 420 dpi) to
   every phone, as the Rust agent did.
 - The agent still grew about 170 KB over 6 minutes of continuous load.

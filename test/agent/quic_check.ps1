@@ -1,4 +1,4 @@
-﻿# The QUIC client on a test phone against the Rust gateway in WSL, through the UDP relay
+# The QUIC client on a test phone against the Rust gateway in WSL, through the UDP relay
 # (the PC's firewall does not let the phone send UDP to it). Prints what the check prints.
 param([Parameter(Mandatory)][string]$Serial, [string]$Distro = 'Debian',
       [string]$GatewayDir = '~/tigragent-oracle', [int]$QuicPort = 47443, [int]$RelayPort = 47450,
@@ -7,10 +7,12 @@ $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $work = Join-Path $root 'work'
 $adb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
 $remote = '/data/local/tmp/tigragent'
+$abi = "$(& $adb -s $Serial shell getprop ro.product.cpu.abi)".Trim()
+$target = if ($abi -eq 'x86_64') { 'android-x86_64' } else { 'android-arm64' }
 $paths = @('--path', $root, '--path', "$root\app\platform\linux")
 foreach ($m in Get-ChildItem "$root\modules" -Directory) { $paths += '--path'; $paths += $m.FullName }
 foreach ($name in 'quic_check', 'udp_relay') {
-    & $Daomai build "$root\test\support\$name.tg" @paths --target=android-arm64 --release -o "$work\$name" | Out-Null
+    & $Daomai build "$root\test\support\$name.tg" @paths --target=$target --release -o "$work\$name" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "$name did not build" }
     & $adb -s $Serial push "$work\$name" "$remote/$name" | Out-Null
 }
