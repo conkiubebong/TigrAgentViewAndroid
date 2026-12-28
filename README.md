@@ -17,7 +17,7 @@ on Android 16).
   APKM and APKS files.
 - Video, audio and control server (`com.genymobile.scrcpy.Server`), speaking
   the scrcpy protocol.
-- Gateway agent (`lib/arm64-v8a/libdaomai_agent.so`, `app/server/agent/`): QUIC to
+- Gateway agent (`lib/<abi>/libdaomai_agent.so`, `app/server/agent/`): QUIC to
   the gateway with video (main and large view), sound, input, clipboard, screen
   size, RPC (`shell`, `auto`, `ls`, `rm`, `mkdir`), `exec`, upload, download and
   the router proxy subcommands; TLS/TCP (control and RPC only) while UDP is
@@ -60,8 +60,14 @@ The result is `work\daomai.apk`. The first build downloads the Tigr modules
 pinned (with SHA-256) in `tools/modules.lock`, so it needs a network
 connection. Compiler warnings W0352 are expected.
 
-The script builds, in order: `classes.dex` (`tools/dexgen`), `lib/arm64-v8a/libapp.so`,
-`lib/arm64-v8a/libdaomai_agent.so`, then packages, aligns and signs the APK.
+The script builds, in order: `classes.dex` (`tools/dexgen`), then `libapp.so` and
+`libdaomai_agent.so` for each ABI, then packages, aligns and signs the APK.
+
+The APK holds `arm64-v8a` and, when `daomai` can build it, `armeabi-v7a` for 32-bit
+ARM phones; Android installs the libraries that match. ARMv7 needs a DaoMai newer than
+0.2.53 (indirect C calls); with 0.2.53 the script warns and builds arm64 only. To choose,
+pass `-Abis arm64-v8a,armeabi-v7a`. To try the 32-bit libraries on a 64-bit phone, install
+with `adb install --abi armeabi-v7a`, or run the daemon with `app_process32`.
 
 ### 3. Sign with your own key
 
@@ -96,6 +102,7 @@ host; `test/agent/gateway.ps1` shows its options.
 ```powershell
 .\test\run_tests.ps1                                   # unit tests, on the PC
 .\tools\check_platform.ps1 -Serial <phone>             # Linux layer, on a phone
+                                                       # (-Target android-armv7 for 32-bit)
 .\test\ui\smoke.ps1 -Serial <phone>                    # daemon
 .\test\ui\layout.ps1 -Serial <phone>                   # layout and selectors
 .\test\ui\install.ps1 -Serial <phone>                  # app screen and installing a bundle
@@ -141,7 +148,8 @@ the encoder's own repeats, which cost less there.
 
 ## Limits
 
-- arm64-v8a only.
+- ARM phones only: `arm64-v8a` and `armeabi-v7a`. 32-bit ARM was tested as a 32-bit
+  process on 64-bit phones, not on a 32-bit-only phone.
 - The gateway applies its screen setting (by default 1080x2340 at 420 dpi) to
   every phone, as the Rust agent did.
 - The agent still grew about 170 KB over 6 minutes of continuous load.

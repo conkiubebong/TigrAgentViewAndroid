@@ -58,6 +58,7 @@ Android calls; everything under `app/platform` does.
 | `app/platform/android/video/cast_repeat.tg` | Large video redrawn through GL: each new frame once plus three repeats 100 ms apart, then nothing, so a nearly still screen costs little. |
 | `app/platform/android/video/cast_video.tg` | The screen as an H.264 stream: encoder, mirrored display and framing. |
 | `app/platform/linux/crypto.tg` | The system's libcrypto (BoringSSL on Android, OpenSSL on Linux): AES-GCM, the QUIC header-protection block, SHA-256 and HKDF. It uses the CPU's crypto instructions, which video at several Mbit/s needs. |
+| `app/platform/linux/cword.tg` | The C machine word: 32 bits on ARMv7, 64 on ARM64 and x86_64. Addresses and C ints cross into C through it. |
 | `app/platform/linux/fd.tg` | Descriptors: errno, closing and blocking modes. |
 | `app/platform/linux/files.tg` | Files, directories, the CPU architecture and random bytes. |
 | `app/platform/linux/memory.tg` | Bytes and text in native memory, and a growable byte queue. |
