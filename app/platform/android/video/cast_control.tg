@@ -22,10 +22,21 @@ _INPUT = "android/hardware/input/IInputManager"
 _POWER_KEY = 26
 _WAKE_KEY = 224
 _BACK_KEY = 4
+# An app may read the clipboard a while after its paste key (Chrome's page
+# process does): the next clipboard write waits this long.
+_PASTE_GAP = 0.25
 
 
 def _uptime() -> int:
     return JNI.call_static_long("android/os/SystemClock", "uptimeMillis", "()J", [])
+
+
+def _joins_paste(m: Message) -> bool:
+    """Text that may travel in the paste before it. A typed line break is the
+    Enter key, so it stays on its own."""
+    if m.kind == SET_CLIPBOARD:
+        return m.flag and m.sequence == 0
+    return m.kind == TEXT and "\n" not in m.text
 
 
 class Controller:
@@ -41,6 +52,8 @@ class Controller:
     stamp: int
     clip_text: str
     apps: list[str]           # start-app requests to run outside message handling
+    waiting: list[Message]    # control messages not yet handled, in order
+    clip_free: float          # when the clipboard may change again after a paste
 
     def __init__(self, video: Video, out: Outbox, autosync: bool):
         self.video = video
@@ -56,6 +69,8 @@ class Controller:
         self.stamp = 0
         self.clip_text = ""
         self.apps = []
+        self.waiting = []
+        self.clip_free = 0.0
         if autosync:
             self.stamp = clip_stamp()
             if sdk() < 26:
@@ -205,18 +220,44 @@ class Controller:
             self._send_clipboard(text)
 
     def _set_clipboard(self, m: Message) -> None:
-        if get_text() != m.text and set_text(m.text):
-            self.clip_text = m.text
+        # A Windows clipboard ends lines with CR LF; Android would keep the CR
+        # as a character of the text.
+        text = m.text.replace("\r\n", "\n") if "\r\n" in m.text else m.text
+        if get_text() != text and set_text(text):
+            self.clip_text = text
             if sdk() >= 26:
                 self.stamp = clip_stamp()
         if m.flag and sdk() >= 24:
-            self.tap_key(279, 0)
+            # wait for the app to finish the key; see also _PASTE_GAP
+            self.tap_key(279, 2)
+            self.clip_free = time.time() + _PASTE_GAP
         if m.sequence != 0:
             ack: list[int] = [1]
             big_endian(ack, m.sequence, 8)
             self.out.add(ack)
 
     # ── dispatch ────────────────────────────────────────────────────────────
+
+    def post(self, m: Message) -> None:
+        self.waiting.append(m)
+
+    def drain(self, now: float) -> None:
+        """Handle the queued messages. A clipboard message too close to a paste
+        stays, with everything behind it; pastes and text that queued up
+        behind a paste join it."""
+        while len(self.waiting) > 0:
+            kind = self.waiting[0].kind
+            if (kind == SET_CLIPBOARD or kind == GET_CLIPBOARD) and now < self.clip_free:
+                return
+            m = self.waiting.pop(0)
+            if m.kind == SET_CLIPBOARD and m.flag and m.sequence == 0:
+                parts: list[str] = [m.text]
+                while len(self.waiting) > 0 and _joins_paste(self.waiting[0]):
+                    following = self.waiting.pop(0)
+                    parts.append(following.text)
+                m.text = "".join(parts)
+            self.handle(m)
+            now = time.time()
 
     def handle(self, m: Message) -> None:
         """One message; a Java failure is logged and the next one goes on."""
@@ -277,7 +318,9 @@ class Controller:
             debug("control message " + str(kind) + " is not supported")
 
     def tick(self, now: float) -> None:
-        """Timers: the display forced off again, and input left stuck down."""
+        """Timers: queued messages, the display forced off again, and input left
+        stuck down."""
+        self.drain(now)
         if self.power_at > 0.0 and now >= self.power_at:
             self.power_at = 0.0
             self.power.applied = -1

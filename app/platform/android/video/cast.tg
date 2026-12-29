@@ -184,7 +184,7 @@ class Session:
                 found, message = next_message(self.incoming)
                 if not found:
                     break
-                self.controller.handle(message)
+                self.controller.post(message)
             self.incoming.compact()
         if self.receiver.closed:
             self.finished = True
